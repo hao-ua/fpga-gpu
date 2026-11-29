@@ -1,4 +1,4 @@
-// zero_init.frag — a variable declared without a value starts at 0 (glslc._zero / shc_gen.c zero_val, 2026-11-13): locals of a loop
+// zero_init.frag — a variable declared without a value starts at 0 (glslc._zero / shc_gen.c zero_val): locals of a loop
 // body every pass, vectors, ints, structs, arrays, matrices, globals, out parameters (aliased, part of a vector, the same variable
 // as an in argument), and the Shadertoy form `float z, d, i; for (s *= i; i++ < 4.0; )`
 precision mediump float;

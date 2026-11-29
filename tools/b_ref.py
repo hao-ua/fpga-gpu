@@ -706,8 +706,9 @@ def gen_frame(seed, ntri=20, WID=64, HGT=32, NL=None):
     # and the study frames must stay the ones measured (all four appended)
     prog0 = os.environ.get('BR_PROG0', 'b_fs_two')
     study = ('b_fs_tex1', 'b_fs_tex2', 'b_fs_tex1m', 'b_fs_tex2p' if prog0 == 'b_fs_tex2p' else 'b_fs_tex2m')   # the packed form in b_fs_tex2m's place: the same draws
-    # BR_PROG0=b_fs_alu16: fb_bench's alu_16 shape — two uniforms and 16 chained vec4 multiply-adds — as draw 0
-    alu = ('b_fs_alu16',) if prog0 == 'b_fs_alu16' else ()
+    # BR_PROG0=b_fs_alu16 / b_fs_alu64: fb_bench's alu_16 / alu_64 shape — two uniforms and 16 / 64 chained vec4
+    # multiply-adds — as draw 0
+    alu = (prog0,) if prog0 in ('b_fs_alu16', 'b_fs_alu64') else ()
     # BR_SKIPTEST=1: the sample-skip scan's programs join the list — three it must
     # refuse (a dependent read, DDX / DDY of a texel, coordinates changed under a texel's IF), three it must allow (an
     # alpha test, a texel's register written again, a part of it written again); br_skip.hex = the verdict per program

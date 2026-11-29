@@ -34,7 +34,7 @@ keeps in R8 textures read through `GL_TEXTURE_SWIZZLE_A = GL_RED`), texture swiz
 view's swizzle after the TEX; `apply.sh` lets GLES 2.0 contexts set it), and dma-buf import for DRI3 (BO_INFO). Every render pass holds the boards' render state for its process (the kernel's PASS ioctl), so X and a
 game can share the boards.
 
-dEQP-GLES2 (VK-GL-CTS, the x11_egl target: pbuffers through X's fpgagpu device; boards A 166 / B 162): of the 17 775
+dEQP-GLES2 (VK-GL-CTS, the x11_egl target: pbuffers through X's fpgagpu device; boards A 166 / B 170): of the 17 775
 cases of info, capability, functional and accuracy, 17 275 pass, 492 are not supported (half-float textures, samplers
 in vertex programs: board A has no TMU, separate 16-bit depth and 8-bit stencil renderbuffers: board B keeps them in
 one D24S8 word) and 8 fail, none of them crashes: the projected mipmap cases (the TMU takes one level of detail per 2x2

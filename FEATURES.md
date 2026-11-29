@@ -228,7 +228,7 @@ All five are user-mode drop-in DLLs on one core library (`host/win/core`).
 - OpenGL ES 2.0 and OpenGL 2.0 (GLSL 1.10) through Mesa 26.3's front ends, with EGL, GLX and GBM; X runs on it with
   glamor, and KMS shows board-B images on HDMI without a copy.
 - Shaders go from NIR into the Windows compiler's back end (`host/win/shc`: optimizer, register allocator, assembler).
-- dEQP-GLES2 (17 775 cases; A 166 / B 162): 17 275 pass, 8 fail (the projected mipmap cases: board B's texture unit
+- dEQP-GLES2 (17 775 cases; A 166 / B 170): 17 275 pass, 8 fail (the projected mipmap cases: board B's texture unit
   takes one level of detail per 2×2 quad), 492 not supported, no crash.
 - Design, status and how to build: [LINUX.md](LINUX.md) and `host/linux/mesa/README.md`.
 
@@ -236,7 +236,7 @@ All five are user-mode drop-in DLLs on one core library (`host/win/core`).
 
 | title | API | status |
 |---|---|---|
-| OpenArena | OpenGL | plays; timedemo at the game's default settings 30.5 fps at 640×480, 23.8 at 800×600 (A 166 / B 162) |
+| OpenArena | OpenGL | plays; timedemo at the game's default settings 31.2 fps at 640×480, 24.0 at 800×600 (A 166 / B 170) |
 | Need for Speed: Hot Pursuit 2 | Direct3D 8 | races run, 22–36 fps at 800×600 (A 147 / B 142); far-depth flicker fixed |
 | Half-Life | OpenGL 1.x | about 60 fps at 640×480; the hang on the first mission's tram ride is fixed in the RTL and in the flashed board A (A 149 and later), not yet replayed in the game |
 | Heroes Chronicles (Heroes III engine) | DirectDraw | menus and play at 800×600×16 |
@@ -277,5 +277,5 @@ All five are user-mode drop-in DLLs on one core library (`host/win/core`).
   - **Windows, dEQP-GLES2:** `texture_functions.invalid.texture2dlod_in_fragment` and `texturecubelod_in_fragment`
     expect a compile error. The fragment core reads a given level, so these programs compile.
 - **Timing margin:**
-  - board B 162 meets timing with 0.000 ns to spare, at 97.3 % of its slices;
+  - board B 170 meets timing with 0.000 ns to spare, at 97.0 % of its slices;
   - board A 166 meets it with +0.008 ns, at 93.1 %.

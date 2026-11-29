@@ -166,10 +166,14 @@ texture unit.
 - **Fragment core** (`shader_core_fs2`, board B):
   - A warp is 16 lanes, which is 4 quads; there are 8 warps.
   - 32 vec4 registers per lane, 64 uniforms, 8 varyings (perspective-correct), 8 samplers, 4096 instructions.
-  - 16 multiply-add lanes.
+  - 16 multiply-add lanes, 6 stages each: the multiplier's 3, and an adder of 3 that aligns and adds in one DSP48.
+  - The register file takes one write a cycle. A multiply-add reserves its write cycle when it issues. A one-cycle
+    result (a move, a uniform or constant load, a select, an integer operation) whose own write cycle is reserved
+    is written in the multiply-add's cycle of its issue instead, so such an operation never waits for a write.
   - Quarter-rate units (4 lanes) for the SFU functions (RCP, RSQRT, LOG2, EXP2, SIN, COS, SQRT, RCPM, RSQM),
     conversions, and integer multiply and divide.
-  - Up to 4 quarter-rate micro-ops in flight per unit class.
+    - From the feed, the SFU functions take 15 stages and SIN / COS 12.
+  - Up to 8 quarter-rate micro-ops in flight per unit class.
   - Up to 8 texture requests in flight.
   - Branches, loops, DISCARD, DDX / DDY.
 - **Vertex core** (`shader_core_vs2`, board A): the same design with vertices in the lanes, 4 warps of 16.

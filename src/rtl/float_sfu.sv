@@ -25,7 +25,14 @@ module float_sfu #(
     input  wire [2:0]           op,             // 0 RCP 1 RSQRT 2 LOG2 3 EXP2
     input  wire [EXP_W+MAN_W:0] x,
     output reg                  out_valid,
-    output reg  [EXP_W+MAN_W:0] result
+    output reg  [EXP_W+MAN_W:0] result,
+    // the same result one cycle earlier and unpacked — what the last stage packs into `result`: its sign, its class
+    // and, for a normal number, the biased exponent and the mantissa field (a multiplier behind the unit takes these
+    // into its own operand stage: float_mul B_PRE)
+    output wire                 u_valid,
+    output wire                 u_sign, u_zero, u_inf, u_nan,
+    output wire [EXP_W-1:0]     u_exp,
+    output wire [MAN_W-1:0]     u_man
 );
     localparam int W=1+EXP_W+MAN_W, SIG=MAN_W+1, BIAS=(1<<(EXP_W-1))-1,
                    INF_E=(1<<EXP_W)-1, SW=MAN_W+2, LFW=24, FW=MAN_W+10, FRAC=MAN_W+8;
@@ -341,5 +348,37 @@ module float_sfu #(
                               : i6 ? (s6 ? {(W){1'b0}} : {1'b0,{EXP_W{1'b1}},{MAN_W{1'b0}}}) : normres;   // |x| >= 2^(EXW-1): 0 / +inf
         endcase
     end
+    // the unpacked view of the value packed above: the class each branch of the case gives, without going through
+    // the packed word (normres: zero when zero6 or an underflow, an infinity on an overflow)
+    wire nr_inf  = ~zero6 & ovf;
+    wire nr_zero = zero6 | (~ovf & unf);
+    reg un, ui, uz, us, uone;
+    always @* begin
+        uone = 1'b0;
+        case (op6)
+          3'd0: begin un = n6;         ui = ~un & (z6 ? 1'b1 : i6 ? 1'b0 : nr_inf); uz = ~un & (z6 ? 1'b0 : i6 ? 1'b1 : nr_zero);
+                      us = ~un & ((z6 | i6) ? s6 : sgn6); end
+          3'd1: begin un = ng6 & ~z6;  ui = ~un & (z6 ? 1'b1 : i6 ? 1'b0 : nr_inf); uz = ~un & (z6 ? 1'b0 : i6 ? 1'b1 : nr_zero);
+                      us = ~un & ~z6 & ~i6 & sgn6; end
+          3'd2: begin un = ng6 | n6;   ui = ~un & (z6 | i6 | nr_inf);               uz = ~un & ~z6 & ~i6 & nr_zero;
+                      us = ~un & (z6 ? 1'b1 : i6 ? 1'b0 : sgn6); end
+          default: begin un = n6;      ui = ~un & ~z6 & (i6 ? ~s6 : nr_inf);        uz = ~un & ~z6 & (i6 ? s6 : nr_zero);
+                      us = ~un & ~z6 & ~i6 & sgn6; uone = ~un & z6; end        // EXP2 of a zero: 1.0
+        endcase
+    end
+    assign u_valid = v6 & ~rst;
+    assign u_sign = us; assign u_zero = uz; assign u_inf = ui; assign u_nan = un;
+    assign u_exp = uone ? BIAS[EXP_W-1:0] : exp_f;
+    assign u_man = uone ? {MAN_W{1'b0}} : man_f;
+    // synthesis translate_off
+    // the unpacked view, packed again and registered, is `result` (every cycle the pipeline holds defined values)
+    wire [W-1:0] u_pk = un ? QNAN : ui ? {us,{EXP_W{1'b1}},{MAN_W{1'b0}}} : uz ? {us,{(W-1){1'b0}}} : {us,u_exp,u_man};
+    reg [W-1:0] u_pk_q; reg u_v_q;
+    always @(posedge clk) begin
+        u_pk_q <= u_pk; u_v_q <= u_valid;
+        if (u_v_q && out_valid && (u_pk_q !== result))
+            $fatal(1, "float_sfu: the unpacked view %h is not the result %h", u_pk_q, result);
+    end
+    // synthesis translate_on
 endmodule
 `default_nettype wire

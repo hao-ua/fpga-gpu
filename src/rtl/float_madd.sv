@@ -1,12 +1,14 @@
 // float_madd — fused-style multiply-add  r = a*b + c  (round-mul, then round-add;
 // 2-rounding, ~1 ULP — the standard GPU MAD, not an IEEE single-rounding FMA).
-// Composes float_mul (lat 3) and float_addsub (FP16 lat 3 / FP24 lat 5) -> FP16 lat 6, FP24 lat 8, II=1.
+// Composes float_mul (lat 3) and float_addsub (FP16 lat 3 / FP24 lat 5, 3 with ADD_TP) -> FP16 lat 6, FP24 lat 8
+// (6 with ADD_TP), II=1.
 // MAC (r += a*b) and DP3/DP4 are built from this unit by the core.
 `default_nettype none
 module float_madd #(
     parameter int EXP_W = 5,
     parameter int MAN_W = 10,
-    parameter bit DSP_ALIGN = 1'b0             // the adder's alignment shift on a DSP48 (float_addsub, FP24 only)
+    parameter bit DSP_ALIGN = 1'b0,            // the adder's alignment shift on a DSP48 (float_addsub, FP24 only)
+    parameter bit ADD_TP = 1'b0                // the adder in 3 stages (float_addsub TWO_PATH, FP24 only)
 )(
     input  wire                 clk,
     input  wire                 rst,
@@ -41,7 +43,7 @@ module float_madd #(
         end
     end
 
-    float_addsub #(.EXP_W(EXP_W), .MAN_W(MAN_W), .DSP_ALIGN(DSP_ALIGN)) u_add (
+    float_addsub #(.EXP_W(EXP_W), .MAN_W(MAN_W), .DSP_ALIGN(DSP_ALIGN), .TWO_PATH(ADD_TP)) u_add (
         .clk, .rst, .in_valid(mul_v), .op(sub_d[MUL_LAT-1]),
         .a(prod), .b(c_d[MUL_LAT-1]), .in_ready(),
         .out_valid(out_valid), .result(result));

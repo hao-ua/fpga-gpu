@@ -1,6 +1,6 @@
 @echo off
 rem run_on_fpga.cmd - Heroes Chronicles: Warlords of the Wasteland on the FPGA GPU, from a copy: the install stays as it is.
-rem This is the HoMM3 engine, and the only HoMM3 on this PC. 800 x 600 x 16; the picture is on board B's HDMI monitor.
+rem This is the HoMM3 engine. 800 x 600 x 16; the picture is on board B's HDMI monitor.
 rem   run_on_fpga.cmd         play; the log is in the copy, fpga_gpu.log
 rem   run_on_fpga.cmd check   everything but starting the game: copies it the first time, about 490 MB
 rem Warlords_og.exe is the one that imports DDRAW.dll: GOG's Warlords.exe uses its own xdd.dll and would never reach ours.

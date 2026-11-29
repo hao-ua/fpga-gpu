@@ -234,7 +234,7 @@ The Mesa README says how to build them.
 
 ## 6. Status
 
-- **Conformance:** dEQP-GLES2 (VK-GL-CTS) on boards A 166 / B 162, 17 775 cases of info, capability, functional and
+- **Conformance:** dEQP-GLES2 (VK-GL-CTS) on boards A 166 / B 170, 17 775 cases of info, capability, functional and
   accuracy. It ran on the x11_egl target, with pbuffers through X's fpgagpu device. The surfaceless target finds no
   device, since libdrm lists no platform device without device-tree data.
   - **17 275 pass.**

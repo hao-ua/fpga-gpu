@@ -3,7 +3,6 @@
 # Sends paced unsequenced junk datagrams (type 0x7F, seq 0) that board A counts and discards, and reads
 # the board's counters (STATUS) before and after: every datagram should show up in rx_ok / udp with
 # fcs, pfdrop and ovf at 0. Pacing matters: Windows silently drops UDP when the NIC queue is full.
-# Measured: 1 000 000 x 1472 B at 990 Mbit/s (118 MB/s) and 100 000 at 99 Mbit/s, all received.
 param([int]$Count = 200000, [int]$Size = 1472, [double]$Mbps = 950)
 Add-Type -TypeDefinition @"
 using System; using System.Net; using System.Net.Sockets; using System.Diagnostics;

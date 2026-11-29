@@ -5055,7 +5055,7 @@ static void test_gl20(void)
 
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
-    if (m == WM_GETMINMAXINFO) {                                /* a window can be larger than this PC's desktop */
+    if (m == WM_GETMINMAXINFO) {                                /* a window can be larger than the desktop */
         ((MINMAXINFO *)l)->ptMaxTrackSize.x = 4000;
         ((MINMAXINFO *)l)->ptMaxTrackSize.y = 4000;
         return 0;

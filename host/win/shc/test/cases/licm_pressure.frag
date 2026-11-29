@@ -1,6 +1,6 @@
 // licm_pressure.frag — 40 vec4 values a 40-pass loop works out from uniforms, each the same every pass: hoisted out of the loop
 // (glslc.licm) all 40 stay live across it, more than the 31 registers; inside it each lives a line. The compile must not
-// fail for the hoist: a register spill retries without it (compile_stage / g2_shc.c compile_opts, 2026-11-13, after TDM's Seascape).
+// fail for the hoist: a register spill retries without it (compile_stage / g2_shc.c compile_opts).
 precision mediump float;
 varying vec4 v0;
 uniform vec4 u[40];

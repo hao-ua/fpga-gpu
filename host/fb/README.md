@@ -53,7 +53,7 @@ To test 100 Mbit/s without touching the PC's NIC settings: `python3 phy_opt.py -
 
 ## Video (`fb_video.py`)
 
-Video files need `ffmpeg` and `ffprobe` (in WSL: `sudo apt install ffmpeg`; installed on 2026-10-25). The test
+Video files need `ffmpeg` and `ffprobe` (in WSL: `sudo apt install ffmpeg`). The test
 animation needs nothing. Board B has no audio output, so the sound is not played.
 
 ```

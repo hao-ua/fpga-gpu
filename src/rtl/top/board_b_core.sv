@@ -49,7 +49,12 @@ module board_b_core
     parameter bit    VOL3D          = 1'b0,          // hardware 3D textures (tmu24 / fb_cmd_b): off on the board (slice room)
     // optional fragment-core operations (b_render FS_XSFU / FS_XCLAMP). STATUS flags bits 28 / 29 report them, so a
     // driver knows what the board's programs may contain
-    parameter int    B3D_QRINF      = 4,             // quarter-rate micro-ops in flight per class (b_render FS_QRINF)
+    parameter int    B3D_QRINF      = 8,             // quarter-rate micro-ops in flight per class (b_render FS_QRINF)
+    parameter bit    B3D_ADD3       = 1'b1,          // the fragment core's adders in 3 stages (b_render FS_ADD3)
+    parameter bit    B3D_QRSHORT    = 1'b0,          // 1: its SFU and SIN / COS paths 2 / 3 stages shorter (b_render FS_QRSHORT);
+                                                     // off: the early feed it needs does not close timing on the full device
+    parameter int    B3D_WRLATE     = 1,             // the fragment core's one-cycle results never wait for a write cycle
+                                                     // (b_render FS_WRLATE: 1 the 1-cycle path, 2 the compares too, 0 off)
     parameter bit    B3D_XSFU       = 1'b1,          // SQRT, RCPM (a divide), RSQM: the SFU's result times an operand in one micro-op
     parameter bit    B3D_XCLAMP     = 1'b0,          // CLAMP in one micro-op: OFF for its cost —
                                                      // +1 664 LUT (float_cmp3 on 16 lanes) for one micro-op per clamp(), under 2 % on
@@ -233,7 +238,7 @@ module board_b_core
     // FS_TEXQ stays b_render's default (no override here: with 2 live TEXes multi-texture shaders run about 8 cycles per
     // quad per sample)
     b_render #(.NLINES(B3D_NLINES), .MAXW(B3D_MAXW), .CELLS(B3D_CELLS), .NTS(B3D_NTS), .FS_NWARP(B3D_NWARP), .VOL3D(VOL3D), .F2_DUAL(B3D_F2_DUAL), .TC_PF(B3D_TC_PF),
-               .TEX_SKIP(B3D_TEX_SKIP), .TEX_W2(B3D_TEX_W2), .FS_PRE(B3D_FS_PRE), .FS_XSFU(B3D_XSFU), .FS_XCLAMP(B3D_XCLAMP), .FS_QRINF(B3D_QRINF)) u_render (.clk(clk_sys), .rst(rst_ddr),
+               .TEX_SKIP(B3D_TEX_SKIP), .TEX_W2(B3D_TEX_W2), .FS_PRE(B3D_FS_PRE), .FS_XSFU(B3D_XSFU), .FS_XCLAMP(B3D_XCLAMP), .FS_QRINF(B3D_QRINF), .FS_ADD3(B3D_ADD3), .FS_QRSHORT(B3D_QRSHORT), .FS_WRLATE(B3D_WRLATE)) u_render (.clk(clk_sys), .rst(rst_ddr),
         .rs_valid, .rs_valid2, .rs_data, .rs_data2, .rs_ready, .rs_take2, .go(rd_go), .discard(rd_discard), .abort(rs_abort), .rt_base(rd_rt_base), .rt_bpl(rd_rt_bpl), .rt_width(rd_rt_width),
         .rt_height(rd_rt_height), .rt_fmt(rd_rt_fmt), .depth16(rd_depth16), .ds_en(rd_ds_en), .ds_base(rd_ds_base), .ds_bpl(rd_ds_bpl),
         .clear_c16(rd_cc16), .clear_dither(rd_cdither), .clear_color_en(rd_cen), .clear_sc_en(rd_csc),

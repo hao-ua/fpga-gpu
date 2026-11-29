@@ -14,7 +14,7 @@ joined by ribbon cables:
 - render targets up to 1280 pixels wide, video modes up to 1280×800;
 - board A culls quads that coarse depth proves hidden before they reach board B.
 
-OpenArena's timedemo runs at 30.5 fps at 640×480 and 23.8 at 800×600 (boards A 166 / B 162). With board A's coarse depth
+OpenArena's timedemo runs at 31.2 fps at 640×480 and 24.0 at 800×600 (boards A 166 / B 170). With board A's coarse depth
 and lazy TRI items off it ran at 29.2 and 21.6, measured on A 153 / B 142 ([PERF_TESTS.md](PERF_TESTS.md)). How to build
 and run it: the rest of this file.
 
@@ -92,14 +92,16 @@ reports. `tools/gen/` is not in git.
 - Air cooling: without it the boards reached 100–105 °C, at or above the part's 100 °C limit.
 
 **Software (Windows 11)**
-- **AMD Vivado 2026.1** at `C:\AMDDesignTools\2026.1\Vivado`, with Artix-7 devices.
+- **AMD Vivado 2026.1** with Artix-7 devices.
   - The licence must cover the xc7a200t (the free Basic tier does).
-  - Call `vivado.bat` / `xvlog.bat` by their full path; they are not on PATH.
-  - Windows Smart App Control had to be turned off before xsim would run.
-- **WSL2** (Ubuntu) with **Python 3**, standard library only (no numpy). It runs the golden generators and the table
+  - The commands below call `vivado.bat` from Vivado's `bin` folder: give its full path when it is not on PATH. The
+    simulation runners (`tools/sim_*.ps1`) expect Vivado in its default install folder; `$viv` at the top of each
+    names it.
+  - Windows Smart App Control blocks xsim's compiled simulations: turn it off.
+- **WSL2** with **Python 3**, standard library only (no numpy). It runs the golden generators and the table
   generator, and git.
-- **MinGW-w64 GCC 8.3.0** for the Windows libraries. The copy that ships inside Vivado is used:
-  `C:\AMDDesignTools\2026.1\Model_Composer\tps\mingw\8.3.0\win64.o\nt`. It has multilib (`-m32`) and the
+- **MinGW-w64 GCC 8.3.0** for the Windows libraries. The copy that ships inside Vivado is used
+  (`Model_Composer\tps\mingw\8.3.0\win64.o\nt` under the install folder). It has multilib (`-m32`) and the
   DirectDraw / Direct3D / GL headers. `GPU2_MINGW` points `host/win/build.ps1` at another copy.
 - Python 3.8 or later on the PC or in WSL for `host/fb`, standard library only.
 
@@ -107,7 +109,7 @@ reports. `tools/gen/` is not in git.
 
 1. **Generate the DDR3 controller (MIG IP)**, about 5 min:
    ```
-   C:\AMDDesignTools\2026.1\Vivado\bin\vivado.bat -mode batch -nojournal -source tools/gen_mig.tcl
+   vivado.bat -mode batch -nojournal -source tools/gen_mig.tcl
    ```
    It creates the IP from `ip/mig_7series_0/mig_a.prj` (DDR3L, 32-bit, 4:1) into `tools/gen/ip/mig_7series_0/`.
 2. **Generate the function tables** that both boards' shader units load at synthesis
@@ -143,9 +145,9 @@ From the repository root, in PowerShell. Both boards run at 120 MHz with DDR3 at
 
 ```
 $env:OC_MHZ = '120'
-C:\AMDDesignTools\2026.1\Vivado\bin\vivado.bat -mode batch -nojournal -source tools/build_board.tcl `
+vivado.bat -mode batch -nojournal -source tools/build_board.tcl `
     -log tools/gen/build_board_A_oc120_<yyyy-mm-dd_HHMM>.log -tclargs A
-C:\AMDDesignTools\2026.1\Vivado\bin\vivado.bat -mode batch -nojournal -source tools/build_board.tcl `
+vivado.bat -mode batch -nojournal -source tools/build_board.tcl `
     -log tools/gen/build_board_B_oc120_<yyyy-mm-dd_HHMM>.log -tclargs B
 ```
 
@@ -158,11 +160,10 @@ C:\AMDDesignTools\2026.1\Vivado\bin\vivado.bat -mode batch -nojournal -source to
 - **Timing:** the log ends with `TIMING WNS=… WHS=…` and `BIT_DONE`. The bitstream is written even when timing fails,
   so read the WNS first.
 - **Time and memory:**
-  - A board build takes about 50–85 min on a 12-core / 24-thread PC with 24 GB of RAM.
+  - A board build takes one to two hours.
   - Synthesis with 8 threads peaks at about 12 GB. `$env:SYNTH_THREADS='2'` keeps it near 7.6 GB, so it fits beside
     another build's place and route (one 4–6 GB process).
-- **Disk:** keep several GB free. Simulation work directories (`tools/gen/simg_*`, `sim_*`, about 0.3 GB each) add up
-  and once filled the disk.
+- **Disk:** keep several GB free. Simulation work directories (`tools/gen/simg_*`, `sim_*`, about 0.3 GB each) add up.
 - **Optional environment settings:** `SYNTH_ONLY`, `PLACE_DIRECTIVE` (default `AltSpreadLogic_high`),
   `ROUTE_DIRECTIVE`, `PHYS_OPT`, `OPT_DIRECTIVE`, `PHYS_OPT_FANOUT`, `B_PBLOCK=0` (board B's floorplan block off).
 - **Bring-up designs:** `tools/build_link.tcl` builds a board-link test design and `tools/build_mig_test.tcl` a DDR3

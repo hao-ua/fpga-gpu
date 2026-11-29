@@ -8,7 +8,7 @@
 #   -Name homm      the copy's folder under %LOCALAPPDATA%\gpu2, default the name of the .exe      -Recopy   copy again, the game has been updated
 #   -Dump           every 4th frame as a .bmp in the copy's frames folder      -Record   Direct3D: F12 saves the last 48 frames of draws in the copy's rec folder
 #   -NoKeep         every vertex is streamed: tells a fault of buffers kept on board A from any other
-# A library is chosen from the import tables of the .exe and of the DLLs beside it that it imports, not from strings in the file: a name in a binary proves nothing (The Sims' Sims.exe holds "ddraw" and does not render with it).
+# A library is chosen from the import tables of the .exe and of the DLLs beside it that it imports, not from strings in the file: a name in a binary proves nothing (an .exe can hold the string "ddraw" and not render with it).
 # An empty log after the game exits means it never called our library: it ran on the PC's GPU, whatever it looked like.
 param(
     [Parameter(Mandatory = $true, Position = 0)][string]$Exe,

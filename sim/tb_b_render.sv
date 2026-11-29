@@ -129,6 +129,17 @@ module tb_b_render;
 `ifdef TB_ADDDSP
                .FS_ADD_DSP(1'b1),
 `endif
+`ifdef TB_ADD5
+               .FS_ADD3(1'b0),                 // -Defines TB_ADD5: the fragment core's 5-stage adders
+`endif
+`ifdef TB_QRSHORT
+               .FS_QRSHORT(1'b1),              // -Defines TB_QRSHORT: its SFU path 13 and SIN / COS 9 stages from the feed
+`endif
+`ifdef TB_WRLATE0
+               .FS_WRLATE(0),                  // -Defines TB_WRLATE0: its one-cycle operations wait for their own write cycle
+`elsif TB_WRLATE2
+               .FS_WRLATE(2),                  // -Defines TB_WRLATE2: the compares' results take the late write cycle too
+`endif
 `ifdef TB_HWPROF
                .PROF(1'b1),                    // -Defines TB_HWPROF: the cumulative profile counters (+HWPROF prints them beside the bench's)
 `endif

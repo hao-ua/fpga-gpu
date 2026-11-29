@@ -11,14 +11,15 @@
 //   W bits, per-lane enables = the active mask at issue). A fixed-latency ("scheduled") result frees its scalar
 //   register one cycle before its write (a block-RAM read presented in the write's cycle returns the new value); a
 //   buffered result frees it at the write.
-//   Scheduled paths (latency from X2): madd 8 (ADD SUB MUL MAD DDX DDY and the chain micro-ops), cmp 1 (MIN MAX SET;
+//   Scheduled paths (latency from X2): madd 6 (8 without ADD3; ADD SUB MUL MAD DDX DDY and the chain micro-ops), cmp 1 (MIN MAX SET;
 //   SETP into the predicate), the 1-cycle path (MOV MOVI LDP LDV of a built-in SEL IADD ISUB ISLT ISGE ISEQ ISNE),
-//   IMUL 3 (16 DSP lanes).
+//   IMUL 3 (16 DSP lanes). WR_LATE: a 1-cycle-path result whose write cycle is taken is written at the madd's latency
+//   instead (its value waits in a delay line), so such an operation never waits for a write cycle.
 //   Chains: DP4 = 4 madd micro-ops into two per-warp accumulators (p0 -> acc1, p2 -> acc2, p1 + acc1
 //   -> acc1, p3 + acc2 -> acc2) then acc1 + acc2 written to every wm component (bit-identical to float_dot4_sum's
 //   (p0 + p1) + (p2 + p3)); DP3 the same without p3; LDV of a user varying = a wavefront: the lambda1 *
 //   D1 + f0 -> acc1.c steps of all written components back to back, then, once the last one has landed, the lambda2 *
-//   D2 + acc1.c -> rd.c steps back to back (each component's two steps are at least 9 cycles apart, so the components
+//   D2 + acc1.c -> rd.c steps back to back (each component's two steps are at least madd + 1 cycles apart, so the components
 //   must not run one after the other), with lambda per lane in built-in row 3 and {f0, D1, D2} per quad in
 //   the triangle store (4 block-RAM copies, one per quad, addressed by the quad's slot). Accumulator steps never touch
 //   the write port; the accumulators live in LUTRAM (read in X): acc1 has one entry per {warp, component} for LDV, a DP
@@ -32,7 +33,9 @@
 //   slot's output store and are read through out_sel ({quad, idx}) as 4 pixels each until out_ack, and the slot's next
 //   warp may run but stalls at its first STO / STOZ until then.
 //   Quarter-rate paths (4 units each, lane 4k+i through unit k in cycle i of a 4-cycle feed, results collected into
-//   one 16-lane write): SFU (RCP RSQRT LOG2 EXP2, 11 + 4 with the SPLIT6 stage), SIN / COS (11 + 4), convert (FTOI ITOF FTOU UTOF TRUNC FLR
+//   one 16-lane write): SFU (RCP RSQRT LOG2 EXP2 and, with XSFU, their products: 15 + 4 from the feed register's cycle
+//   — the unit's 12 and 3 for the multiplier; 13 + 4 with QR_SHORT), SIN / COS (12 + 4; 9 + 4 with QR_SHORT),
+//   convert (FTOI ITOF FTOU UTOF TRUNC FLR
 //   CEIL RNDE, 2 + 4), IMUL (3 + 4), the divider (4 rounds of W + 2, one in flight; no IOP unit). One shared
 //   feeder: a quarter-rate micro-op issues every 4th cycle at most, up to
 //   QR_INF in flight per class; results wait in one shared queue of 4 x QR_INF entries
@@ -100,16 +103,36 @@ module shader_core_fs2 #(
                                                 // OFF on the boards (float_cmp3 is 182 LUT against
                                                 // float_cmp's 78, +1 664 on 16 lanes, for one micro-op per clamp); tb_fs2 has it on
                                                 // (either parameter 0 = its opcodes kill the warp, as an IOP does: C_BAD)
-    parameter int QR_INF = 4,                   // micro-ops in flight per quarter-rate class (SFU, SIN / COS, convert, IMUL): 2 or 4.
-                                                // With 2: a sin / cos is ~21 cycles in flight, so the class takes one micro-op
-                                                // per ~10.5 cycles while the feeder allows one per 4 — a trig-heavy shader (a
-                                                // Shadertoy tunnel: 791 SIN / COS of 5 640 micro-ops a warp) issues in 52 % of the cycles,
-                                                // 72 % of the idle ones a SIN / COS waiting for its class. The units are 15-cycle
-                                                // pipelines fed every 4th cycle: they hold four feeds. 4 = a collector's meta queue of 4,
-                                                // the shared result queue of 16 (tb_fs2 at 8 warps: that warp's cycles -26 %)
+    parameter int QR_INF = 8,                   // micro-ops in flight per quarter-rate class (SFU, SIN / COS, convert, IMUL): 2, 4 or 8.
+                                                // A sin / cos is ~21 cycles in flight (issue, the 4 feed cycles, the unit, the
+                                                // collector, the result queue, a free write cycle; ~18 with QR_SHORT), so a
+                                                // class takes at most QR_INF micro-ops per ~21 cycles: one per ~10.5 with 2, ~5.3
+                                                // with 4; with 8 the shared feeder's one per 4 is the limit. Sizes: a collector's meta queue of
+                                                // QR_INF entries, the shared result queue of 4 x QR_INF (LUTRAM)
     parameter bit PROF = 1'b0,                  // the profile events (prof_ev) for the board's cycle counters (b_render PROF)
     parameter bit ADD_DSP = 1'b0,               // the lanes' adders (the multiply-add's and LDV_MODE 2's second one) do their alignment
                                                 // shift on a DSP48 each (float_addsub DSP_ALIGN): LUTs for DSPs, bit-identical
+    parameter bit ADD3 = 1'b1,                  // the lanes' adders in 3 stages instead of 5 (float_addsub TWO_PATH, a DSP48 each):
+                                                // the multiply-add 6 instead of 8. Bit-identical
+    parameter bit QR_SHORT = 1'b0,              // 1: the SFU path 13 stages from the feed instead of 15, SIN / COS 9 instead of 12
+                                                // (bit-identical): both units take a lane one cycle before the feed register
+                                                // hands it over (the starting micro-op's first lanes straight from X2's
+                                                // operand), sincos_sfu runs its 10-stage form, and XSFU's multiplier takes the
+                                                // SFU's result as it is being packed (float_sfu's unpacked view). Three
+                                                // collectors can then fill in one cycle: they are taken SFU first and
+                                                // SIN / COS last, the order in which one shadow slot each still suffices.
+                                                // OFF on the boards: the early feed puts the register file's RAM output and
+                                                // the way to the units' RAM / DSP columns into one cycle, which a full
+                                                // device does not close at 120 MHz (the feed register's cycle is that way)
+    parameter int WR_LATE = 1,                  // a one-cycle result whose write cycle (3 after its issue) an earlier
+                                                // multiply-add has reserved: 0 = the operation waits at the head for an issue
+                                                // cycle whose write cycle is free (behind a warp in a chain of vec4
+                                                // multiply-adds that is one issue cycle in MADD_LAT + 2); 1 = it issues
+                                                // and its result is written in the cycle a multiply-add issued with it
+                                                // would write (no other issue can hold that one), waiting for it in a
+                                                // delay line — the 1-cycle path's results (MOV MOVI LDP, LDV of a
+                                                // built-in, SEL, the integer operations); 2 = those of MIN / MAX / SET
+                                                // too (one more select of 16 lanes in front of the delay line)
     parameter     RCP_MEM = "tools/gen/fp24_rcp_seed.mem", RSQRT_MEM = "tools/gen/fp24_rsqrt_seed.mem",
                   LOG2_MEM = "tools/gen/fp24_log2_lut.mem", EXP2_MEM = "tools/gen/fp24_exp2_lut.mem",
                   SIN_MEM = "tools/gen/fp24_sin_lut.mem"
@@ -207,7 +230,7 @@ module shader_core_fs2 #(
     localparam int MW = WW + 7 + 16;                                // result meta {warp, scalar address, lanes}
     localparam int TQW = (TEXQ > 1) ? $clog2(TEXQ) : 1, TLW = $clog2(TEXQ + 1);   // TEX entry pointers / live count
     localparam int TMW = WW + 5 + 4 + 16;                           // TEX meta {warp, rd, wm, lanes}
-    localparam int ADDSUB_LAT = (MAN_W <= 10) ? 3 : 5, MADD_LAT = 3 + ADDSUB_LAT;
+    localparam int ADDSUB_LAT = (MAN_W <= 10 || ADD3) ? 3 : 5, MADD_LAT = 3 + ADDSUB_LAT;   // float_addsub's latency policy
     localparam bit LDV1 = (LDV_MODE != 0), LDVR = (LDV_MODE == 1), LDV2P = (LDV_MODE == 2);   // one issued micro-op / the ring / the second adder
     localparam [W-1:0] ONE1 = (((1 << (EXP_W-1)) - 1) << MAN_W);
     localparam [LW-1:0] ONEL = {16{ONE1}}, ZEROL = '0;
@@ -412,6 +435,7 @@ module shader_core_fs2 #(
     // a two-component micro-op (STO2's STO, TEX2's TEX: the issuing warp's class bit): read copy 1 fetches rs0's
     // component x_s1c (the micro-op's source-1 address) instead of rs1; x_c2 = a TEX's second coordinate
     reg         x_two; reg [1:0] x_s1c, x_c2;
+    reg         x_late;                                             // WR_LATE: the one-cycle micro-op took the late write cycle
     wire        x_ldvi = (f_op(x_ins) == LDV) & ~x_ins[3];
     // built-in storage: per lane two LUTRAMs (component 0 / 1 of a row) x {warp, row}; written one quad-row per cycle
     // for the warp being launched (ap), read in X2 at the registered address; gl_FrontFacing = one bit per quad
@@ -459,6 +483,7 @@ module shader_core_fs2 #(
     reg  x2_valid; reg [WW-1:0] x2_w; reg [1:0] x2_wc; reg [15:0] x2_am, x2_sm; reg [4:0] x2_rd; reg [2:0] x2_mk; reg x2_ll;
     reg  x2_madd, x2_cmp, x2_setp, x2_one, x2_sto, x2_stoz, x2_int, x2_sel, x2_ldp, x2_ldv, x2_movi, x2_sub, x2_ddx, x2_ddy;
     reg  x2_qr, x2_sfu, x2_sc, x2_cvt, x2_imul, x2_idiv;
+    reg  x2_late;                                   // WR_LATE: the micro-op's result is written in the late cycle
     reg  x2_sfum, x2_sqrt;                          // XSFU: the unit's result is multiplied by an operand / by its own argument (SQRT)
     reg  [1:0] x2_cmpop, x2_m0, x2_m1, x2_m2, x2_sc_c, x2_madm, x2_sfuop, x2_divmode, x2_tgt; reg [2:0] x2_intop, x2_cvtop;
     reg  x2_cos; reg [W-1:0] x2_imm; reg [2:0] x2_cc;
@@ -526,6 +551,7 @@ module shader_core_fs2 #(
     wire [CLS_W-1:0] fq_cls = decode_cls(fq_ins);
     // per-warp S outputs
     wire [NWARP-1:0] rdy_v, busy_v, fin_v, err_v, first_v, last_v, tex1_v, two_v;
+    wire [NWARP-1:0] late_v;                                        // WR_LATE: the warp's issue would take the late write cycle
     wire [NWARP-1:0] pa_v, ph_v;                                    // (profile) the warp runs (busy, not finished, not killed) / its head micro-op is loaded
     wire [3:0]  xc_v [0:NWARP-1];                                   // {s1a[1:0], s2a[1:0]} of each warp's head micro-op
     wire [WBW-1:0] wbm_v [0:NWARP-1];                               // the wb_busy bit the warp's issue would set
@@ -756,7 +782,14 @@ module shader_core_fs2 #(
         // (LDV1: an LDV's write slot is taken when its second step starts, not at the issue)
         wire sched = gpr_u & (madd_u | cls[C_CMP] | cls[C_ONE]) & ~(LDVR & cls[C_LDVI]);
         wire [4:0] lat = (LDV2P & cls[C_LDVI]) ? 5'(MADD_LAT + ADDSUB_LAT) : madd_u ? 5'(MADD_LAT) : 5'd1;   // from X2 (LDV2P: the LDV's second adder behind the multiply-add)
-        wire wbc = sched & wb_busy[lat + 5'd2];                      // the write lands 2 + lat cycles after S
+        // WR_LATE: a one-cycle result whose own write cycle (S + 3) is taken goes to the one a multiply-add issued
+        // now would get (S + MADD_LAT + 2): reserved by no other issue, since the multiply-add's is the longest fixed
+        // latency and one micro-op issues a cycle — only an LDV's second step of LDV_MODE 1 / 2 can hold it, and then
+        // the operation waits
+        wire late_c = sched & ((WR_LATE >= 1 && cls[C_ONE]) | (WR_LATE >= 2 && cls[C_CMP]));
+        wire late = late_c & wb_busy[3];
+        wire wbc = late_c ? (wb_busy[3] & wb_busy[MADD_LAT + 2])
+                          : (sched & wb_busy[lat + 5'd2]);          // the write lands 2 + lat cycles after S
         wire mbc = madd_u & mblk;                                    // LDV1: the lanes are kept free for waiting second steps
         wire ubusy = cls[C_QR] & ((qr_hold != 3'd0) | (cls[C_SFU] & qf_sfu) | (cls[C_SC] & qf_sc) |
                                   (cls[C_CVT] & qf_cvt) | (cls[C_IMUL] & qf_imul) |
@@ -803,7 +836,9 @@ module shader_core_fs2 #(
         assign ins_v[gw] = ins; assign cls_v[gw] = cls; assign rc_v[gw] = rc; assign wc_v[gw] = wc; assign mk_v[gw] = mk;
         assign am_v[gw] = active; assign sm_v[gw] = active & ~killed; assign kill_v[gw] = killed;
         assign busy_v[gw] = busy; assign fin_v[gw] = fin; assign err_v[gw] = err; assign first_v[gw] = first; assign last_v[gw] = last;
-        assign wbm_v[gw] = sched ? (WBW'(1) << (lat + 5'd1)) : WBW'(0);   // the wb_busy bit this warp's issue would set
+        assign wbm_v[gw] = !sched ? WBW'(0) : late ? (WBW'(1) << (MADD_LAT + 1))
+                                                   : (WBW'(1) << (lat + 5'd1));   // the wb_busy bit this warp's issue would set
+        assign late_v[gw] = late;
         assign tex1_v[gw] = tex_first;
         assign pa_v[gw] = busy & ~fin & ~err; assign ph_v[gw] = iv & ~q_flush_d & ~fill_d;
         assign two_v[gw] = (STO2 & cls[C_STO]) | (TEX2 & cls[C_TEX]); assign xc_v[gw] = {s1a[1:0], s2a[1:0]};
@@ -981,6 +1016,7 @@ module shader_core_fs2 #(
     // STO2 / TEX2: the issuing warp's "two components" class bit (one more one-hot column, the same depth as the
     // bundle's) and the component fields of its second read (four more columns)
     wire        s_two = |(grant & two_v);
+    wire        s_late = |(grant & late_v);                         // WR_LATE: the issuing micro-op takes the late write cycle
     wire [3:0]  s_xc;
     generate for (gb = 0; gb < 4; gb = gb + 1) begin : XCO
         wire [NWARP-1:0] col;
@@ -1002,7 +1038,7 @@ module shader_core_fs2 #(
             if (tmw_v) tmeta[tmw_e] <= tmw_d;
             if (issue) begin x_w <= sel; x_ins <= s_ins; x_rc <= s_rc; x_wc <= s_wc; x_mk <= s_mk;
                              x_first <= s_first; x_last <= s_last; x_two <= s_two; x_s1c <= s_xc[3:2]; x_c2 <= s_xc[1:0];
-                             x_am <= s_am; x_sm <= s_sm; end
+                             x_am <= s_am; x_sm <= s_sm; x_late <= s_late; end
             // TEX: the staging is owned from the first micro-op to the last request; live count; meta in issue order
             if (seq_done) tex_own_v <= 1'b0;
             if (s_tex1) begin tex_own_v <= 1'b1; tm_own <= tm_wp; tm_wp <= nxt_t(tm_wp); end
@@ -1071,6 +1107,7 @@ module shader_core_fs2 #(
         acc1_x <= acc1[acc1_ra]; acc2_x <= acc2[x_w];
         x2_valid <= x_valid & ~rst_q;
         x2_w <= x_w; x2_wc <= x_wc; x2_mk <= x_mk; x2_am <= x_am; x2_sm <= x_sm; x2_rd <= f_rd(x_ins);
+        x2_late <= (WR_LATE != 0) & x_late;
         x2_madd <= is_madd(x_op) | (x_op == DP3) | (x_op == DP4) | x_ldvi;
         // the target: 0 register, 1 acc1 entry 0, 2 acc2, 3 a lambda1 step: acc1 entry = its component; x2_ll = it is the LDV's last
         x2_tgt <= (x_mk == MK_P1 || x_mk == MK_A1) ? 2'd1 : (x_mk == MK_P2 || x_mk == MK_A2) ? 2'd2 : (x_mk == MK_L0) ? 2'd3 : 2'd0;
@@ -1202,7 +1239,7 @@ module shader_core_fs2 #(
     wire [15:0] vm, vc;
     wire [2:0] cmp_op = (x2_cmpop == 2'd2) ? x2_cc : (x2_cmpop == 2'd3) ? 3'd6 : {1'b0, x2_cmpop};   // float_cmp: 0 MIN 1 MAX 2 SLT 3 SGE 4 SEQ 5 SNE; float_cmp3: 6 CLAMP
     generate for (gl = 0; gl < 16; gl = gl + 1) begin : LANE
-        float_madd #(.EXP_W(EXP_W), .MAN_W(MAN_W), .DSP_ALIGN(ADD_DSP)) u_madd (.clk, .rst(rst_q), .in_valid((x2_valid & x2_madd) | au_r), .sub(x2_sub & (m_mk == MK_N)),
+        float_madd #(.EXP_W(EXP_W), .MAN_W(MAN_W), .DSP_ALIGN(ADD_DSP), .ADD_TP(ADD3)) u_madd (.clk, .rst(rst_q), .in_valid((x2_valid & x2_madd) | au_r), .sub(x2_sub & (m_mk == MK_N)),
             .a(ma[gl*W +: W]), .b(mb[gl*W +: W]), .c(mc[gl*W +: W]), .out_valid(vm[gl]), .result(y_madd[gl*W +: W]), .prod_o());
         if (XCLAMP) begin : C3                                      // CLAMP rd, x, lo, hi: the third operand is its upper bound
             float_cmp3 #(EXP_W, MAN_W) u_cmp (.clk, .rst(rst_q), .in_valid(x2_valid & (x2_cmp | x2_setp)), .op(cmp_op),
@@ -1228,7 +1265,7 @@ module shader_core_fs2 #(
                 p2d[0] <= p2;
                 for (int i = 1; i < ADDSUB_LAT; i++) p2d[i] <= p2d[i-1];
             end
-            float_addsub #(.EXP_W(EXP_W), .MAN_W(MAN_W), .DSP_ALIGN(ADD_DSP)) u_add2 (.clk, .rst(rst_q), .in_valid(1'b1), .op(1'b0), .a(p2d[ADDSUB_LAT-1]),
+            float_addsub #(.EXP_W(EXP_W), .MAN_W(MAN_W), .DSP_ALIGN(ADD_DSP), .TWO_PATH(ADD3)) u_add2 (.clk, .rst(rst_q), .in_valid(1'b1), .op(1'b0), .a(p2d[ADDSUB_LAT-1]),
                 .b(y_madd[gl*W +: W]), .in_ready(), .out_valid(), .result(y_ldv[gl*W +: W]));
         end
     end else begin : NL2P
@@ -1297,20 +1334,43 @@ module shader_core_fs2 #(
     reg [WW-1:0] mdl_w [0:MADD_LAT-1]; reg [6:0] mdl_a [0:MADD_LAT-1]; reg [15:0] mdl_l [0:MADD_LAT-1];
     reg [1:0] mdl_t [0:MADD_LAT-1]; reg mdl_f [0:MADD_LAT-1];
     reg sdl_v; reg [WW-1:0] sdl_w; reg [6:0] sdl_a; reg [15:0] sdl_l; reg [LW-1:0] sdl_y;
+    // WR_LATE: a one-cycle micro-op that took the late write cycle travels the multiply-add's delay line as a register
+    // write (target 0) marked mdl_o: its scoreboard clear and its write cycle are the multiply-add's, its value comes
+    // from the late line below instead of the lanes. (No LDV second step starts beside it: that step's write cycle
+    // would be the same one.)
+    wire x2_lw = x2_late & (x2_one | x2_cmp);
+    reg  mdl_o [0:MADD_LAT-1]; reg cdl_late;
     always @(posedge clk) begin
         if (rst_q) begin mdl_v <= '0; cdl_v <= 1'b0; sdl_v <= 1'b0; end
         else begin
-            mdl_v <= {mdl_v[MADD_LAT-2:0], (x2_valid & x2_madd) | au_r};
+            mdl_v <= {mdl_v[MADD_LAT-2:0], (x2_valid & (x2_madd | x2_lw)) | au_r};
             cdl_v <= x2_valid & (x2_cmp | x2_setp);
-            sdl_v <= x2_valid & x2_one;
+            sdl_v <= x2_valid & x2_one & ~x2_lw;
         end
-        for (int i = MADD_LAT-1; i > 0; i--) begin mdl_w[i] <= mdl_w[i-1]; mdl_a[i] <= mdl_a[i-1]; mdl_l[i] <= mdl_l[i-1]; mdl_t[i] <= mdl_t[i-1]; mdl_f[i] <= mdl_f[i-1]; end
+        for (int i = MADD_LAT-1; i > 0; i--) begin mdl_w[i] <= mdl_w[i-1]; mdl_a[i] <= mdl_a[i-1]; mdl_l[i] <= mdl_l[i-1]; mdl_t[i] <= mdl_t[i-1]; mdl_f[i] <= mdl_f[i-1]; mdl_o[i] <= mdl_o[i-1]; end
         mdl_w[0] <= x2_w; mdl_a[0] <= {x2_rd, x2_wc}; mdl_l[0] <= x2_am; mdl_t[0] <= x2_tgt; mdl_f[0] <= x2_ll;
+        mdl_o[0] <= x2_valid & x2_lw; cdl_late <= x2_lw & x2_cmp;
         // LDV1: an LDV's second step is a register write with the meta its first step left in the ring
         if (au_r) begin mdl_w[0] <= au_m[MW-1 -: WW]; mdl_a[0] <= au_m[16 +: 7]; mdl_l[0] <= au_m[15:0]; mdl_t[0] <= 2'd0; end
         cdl_w <= x2_w; cdl_a <= {x2_rd, x2_wc}; cdl_l <= x2_am; cdl_setp <= x2_setp;
         sdl_w <= x2_w; sdl_a <= {x2_rd, x2_wc}; sdl_l <= x2_am; sdl_y <= one_y;
     end
+    // WR_LATE, the late line: the value of a late one-cycle result — the 1-cycle path's register or, WR_LATE 2, the
+    // compare's result in that same cycle — delayed MADD_LAT - 2 cycles, so it stands at lt_q in the cycle before its
+    // write (lt_n: the entry is at the delay line's stage MADD_LAT - 2), from where the W stage's write register takes it
+    localparam int LTN = MADD_LAT - 2;
+    wire lt_n = mdl_v[MADD_LAT-2] & mdl_o[MADD_LAT-2];
+    wire [LW-1:0] lt_q;
+    generate if (WR_LATE != 0) begin : LT
+        reg [LW-1:0] d [0:LTN-1];
+        always @(posedge clk) begin
+            d[0] <= (WR_LATE >= 2 && cdl_late) ? y_cmp : sdl_y;
+            for (int i = 1; i < LTN; i++) d[i] <= d[i-1];
+        end
+        assign lt_q = d[LTN-1];
+    end else begin : NLT
+        assign lt_q = '0;
+    end endgenerate
     // LDV2P: an LDV's entry goes on from the madd delay line's tail (target 3) through the second adder's stages; its
     // write is the cycle after stage L2 - 2 (ldv_gw), the scoreboard clear at that stage
     localparam int L2 = ADDSUB_LAT;
@@ -1330,7 +1390,7 @@ module shader_core_fs2 #(
     // a madd result for a register (not an accumulator) at the write port, a register of its own: it decides whether a
     // buffered result writes, and that goes on to the scoreboard (the path mdl_t -> bw_a -> hz)
     reg madd_gw;
-    always @(posedge clk) madd_gw <= ~rst_q & mdl_v[MADD_LAT-2] & (mdl_t[MADD_LAT-2] == 2'd0);
+    always @(posedge clk) madd_gw <= ~rst_q & mdl_v[MADD_LAT-2] & (mdl_t[MADD_LAT-2] == 2'd0) & ~mdl_o[MADD_LAT-2];
     // readiness one stage ahead of the landing: the step that sees it issues in the landing cycle and
     // reads the accumulator in X, the cycle after the LUTRAM write; the LDV's per component (mdl_a[1:0] = the component)
     assign acc1_land = mdl_v[MADD_LAT-2] & (mdl_t[MADD_LAT-2] == 2'd1);
@@ -1403,6 +1463,17 @@ module shader_core_fs2 #(
         end
     end
     wire [W-1:0] ux [0:3], ux2 [0:3];                               // unit k's operands this feed cycle
+    // QR_SHORT: the SFU's and the SIN / COS unit's feed one cycle ahead of that — lane 4k of the micro-op in X2 in its
+    // start cycle (its operand is what qr_x takes), lanes 4k+1 .. 4k+3 out of qr_x in the first three feed cycles. A
+    // start in the last feed cycle of the micro-op before it (the closest two are, 4 cycles apart) does not collide:
+    // that one's early feed ended a cycle before.
+    wire qe_run = qr_run & (qr_i != 2'd3);
+    wire [1:0] qe_i = qr_i + 2'd1;
+    wire qe_sfu = QR_SHORT ? (qr_start ? x2_sfu : (qe_run & qr_cls[0])) : (qr_run & qr_cls[0]);
+    wire qe_sc  = QR_SHORT ? (qr_start ? x2_sc  : (qe_run & qr_cls[1])) : (qr_run & qr_cls[1]);
+    wire [1:0] qe_sfuop = (QR_SHORT & qr_start) ? x2_sfuop : qr_sfuop;
+    wire qe_cos = (QR_SHORT & qr_start) ? x2_cos : qr_cos;
+    wire [W-1:0] uxe [0:3];
     wire [3:0] u_sfu_ov, u_sc_ov, u_cvt_ov;
     wire [W-1:0] u_sfu_y [0:3], u_sc_y [0:3], u_cvt_y [0:3], u_imul_y [0:3];
     wire [4*W-1:0] int4_a, int4_b, int4_ym, y_div4; wire int4_vm;
@@ -1412,19 +1483,26 @@ module shader_core_fs2 #(
     generate for (gu = 0; gu < 4; gu = gu + 1) begin : QU
         assign ux[gu]  = qr_x [(4*gu + qr_i)*W +: W];
         assign ux2[gu] = qr_x2[(4*gu + qr_i)*W +: W];
+        assign uxe[gu] = !QR_SHORT ? ux[gu] : qr_start ? a_m[(4*gu)*W +: W] : qr_x[(4*gu + qe_i)*W +: W];
         wire su_ov; wire [W-1:0] su_y;                              // the unit's own result
+        wire su_uv, su_us, su_uz, su_ui, su_un; wire [EXP_W-1:0] su_ue; wire [MAN_W-1:0] su_um;   // and its unpacked view, a cycle earlier
         float_sfu #(.EXP_W(EXP_W), .MAN_W(MAN_W), .K(EXP_W >= 7 ? 12 : 8), .KLOG(EXP_W >= 7 ? 11 : 8), .SPLIT6(1'b1), .SPLIT1B(1'b1),   // SPLIT1B: splits the rsqrt seed RAM -> squaring DSPs path (timing at 120 MHz)
             .RCP_MEM(RCP_MEM), .RSQRT_MEM(RSQRT_MEM), .LOG2_MEM(LOG2_MEM), .EXP2_MEM(EXP2_MEM)) u_sfu (
-            .clk, .rst(rst_q), .in_valid(qr_run & qr_cls[0]), .op({1'b0, qr_sfuop}), .x(ux[gu]),
-            .out_valid(su_ov), .result(su_y));
-        // XSFU: the result times an operand. The operand and the two flags travel beside the unit (SL = its latency with
-        // SPLIT1B and SPLIT6, checked below); a multiplier takes both; beside it the unit's result, the operand and the
-        // flags wait its 3 cycles, and the stage hands on the unit's result (a plain RCP / RSQRT / LOG2 / EXP2), the
+            .clk, .rst(rst_q), .in_valid(qe_sfu), .op({1'b0, qe_sfuop}), .x(uxe[gu]),
+            .out_valid(su_ov), .result(su_y),
+            .u_valid(su_uv), .u_sign(su_us), .u_zero(su_uz), .u_inf(su_ui), .u_nan(su_un), .u_exp(su_ue), .u_man(su_um));
+        // XSFU: the result times an operand. The operand and the two flags travel beside the unit (md, from the feed
+        // register's cycle: SL stages to the unit's registered result — its latency with SPLIT1B and SPLIT6, less the
+        // early feed's cycle; checked below); a multiplier takes both; beside it the unit's result, the operand and the
+        // flags wait until its product, and the stage hands on the unit's result (a plain RCP / RSQRT / LOG2 / EXP2), the
         // operand itself (SQRT of a zero: SEL's rule, FTZ) or the product — with MUL's rule that a zero product is +0
         // (float_madd adds +0 to it). Every result of the unit passes the stage, so the stream keeps its order and the
-        // collector below sees one valid per feed cycle as without the stage, 3 cycles later.
+        // collector below sees one valid per feed cycle as without the stage, 3 cycles later (QR_SHORT: 2 — the
+        // multiplier's operand stage takes the unit's result unpacked, in the cycle the unit packs it).
         if (XSFU) begin : XM
-            localparam int SL = 12, ML = 3;
+            localparam int UL = 12;                                 // float_sfu's latency
+            localparam int SL = QR_SHORT ? UL - 1 : UL, ML = 3;
+            localparam int BL = QR_SHORT ? ML - 1 : ML;             // the product after the unit's registered result
             reg [W+1:0] md [0:SL-1];                                // {SQRT, multiply, operand}
             always @(posedge clk) begin
                 md[0] <= {qr_sq, qr_fm, ux2[gu]};
@@ -1432,36 +1510,45 @@ module shader_core_fs2 #(
             end
             wire [W-1:0] xm_m = md[SL-1][W-1:0];
             wire [W-1:0] xm_p; wire xm_pv;
-            float_mul #(EXP_W, MAN_W) u_xm (.clk, .rst(rst_q), .in_valid(su_ov), .a(xm_m), .b(su_y), .in_ready(), .out_valid(xm_pv), .result(xm_p));
-            reg [2*W+1:0] bd [0:ML-1];                              // {SQRT, multiply, operand, the unit's result}
+            if (QR_SHORT) begin : PRE
+                float_mul #(.EXP_W(EXP_W), .MAN_W(MAN_W), .B_PRE(1'b1)) u_xm (.clk, .rst(rst_q), .in_valid(su_uv), .a(md[SL-2][W-1:0]), .b({W{1'b0}}),
+                    .in_ready(), .out_valid(xm_pv), .result(xm_p),
+                    .pb_sign(su_us), .pb_zero(su_uz), .pb_inf(su_ui), .pb_nan(su_un), .pb_exp(su_ue), .pb_man(su_um));
+            end else begin : REG
+                float_mul #(EXP_W, MAN_W) u_xm (.clk, .rst(rst_q), .in_valid(su_ov), .a(xm_m), .b(su_y), .in_ready(), .out_valid(xm_pv), .result(xm_p));
+            end
+            reg [2*W+1:0] bd [0:BL-1];                              // {SQRT, multiply, operand, the unit's result}
             always @(posedge clk) begin
                 bd[0] <= {md[SL-1][W+1:W], xm_m, su_y};
-                for (int i = 1; i < ML; i++) bd[i] <= bd[i-1];
+                for (int i = 1; i < BL; i++) bd[i] <= bd[i-1];
             end
-            wire [W-1:0] xm_y = bd[ML-1][W-1:0], xm_md = bd[ML-1][2*W-1:W];
-            wire xm_fm = bd[ML-1][2*W], xm_sq = bd[ML-1][2*W+1];
+            wire [W-1:0] xm_y = bd[BL-1][W-1:0], xm_md = bd[BL-1][2*W-1:W];
+            wire xm_fm = bd[BL-1][2*W], xm_sq = bd[BL-1][2*W+1];
             assign u_sfu_y[gu]  = !xm_fm ? xm_y : (xm_sq && xm_md[W-2:MAN_W] == '0) ? xm_md :
                                   (xm_p[W-2:MAN_W] == '0) ? {W{1'b0}} : xm_p;
             assign u_sfu_ov[gu] = xm_pv;
             // synthesis translate_off
-            // the two latencies this stage counts on, checked once the pipelines hold nothing from before the reset
-            reg [SL-1:0] vd; reg [ML-1:0] pd; reg [5:0] warm;
+            // the latencies this stage counts on, checked once the pipelines hold nothing from before the reset: the
+            // unit's (from its own feed), the operand line's (from the feed register's cycle) and the multiplier's
+            reg [UL-1:0] vd; reg [SL-1:0] od; reg [BL-1:0] pd; reg [5:0] warm;
             always @(posedge clk) begin
-                if (rst_q) begin vd <= '0; pd <= '0; warm <= 6'd0; end
+                if (rst_q) begin vd <= '0; od <= '0; pd <= '0; warm <= 6'd0; end
                 else begin
-                    vd <= {vd[SL-2:0], qr_run & qr_cls[0]};
-                    pd <= {pd[ML-2:0], su_ov};
+                    vd <= {vd[UL-2:0], qe_sfu};
+                    od <= {od[SL-2:0], qr_run & qr_cls[0]};
+                    pd <= {pd[BL-2:0], su_ov};
                     if (warm != 6'd40) warm <= warm + 6'd1;
-                    if (warm == 6'd40 && (vd[SL-1] !== su_ov)) $fatal(1, "shader_core_fs2: float_sfu's latency is not %0d (XSFU's operand delay)", SL);
-                    if (warm == 6'd40 && (pd[ML-1] !== xm_pv)) $fatal(1, "shader_core_fs2: float_mul's latency is not %0d (XSFU)", ML);
+                    if (warm == 6'd40 && (vd[UL-1] !== su_ov)) $fatal(1, "shader_core_fs2: float_sfu's latency is not %0d", UL);
+                    if (warm == 6'd40 && (od[SL-1] !== su_ov)) $fatal(1, "shader_core_fs2: XSFU's operand line (%0d) does not meet the unit's result", SL);
+                    if (warm == 6'd40 && (pd[BL-1] !== xm_pv)) $fatal(1, "shader_core_fs2: float_mul's product is not %0d after the unit's result (XSFU)", BL);
                 end
             end
             // synthesis translate_on
         end else begin : NXM
             assign u_sfu_y[gu] = su_y; assign u_sfu_ov[gu] = su_ov;
         end
-        sincos_sfu #(.EXP_W(EXP_W), .MAN_W(MAN_W), .KSIN(10), .SIN_MEM(SIN_MEM)) u_sc (
-            .clk, .rst(rst_q), .in_valid(qr_run & qr_cls[1]), .op(qr_cos), .x(ux[gu]), .out_valid(u_sc_ov[gu]), .result(u_sc_y[gu]));
+        sincos_sfu #(.EXP_W(EXP_W), .MAN_W(MAN_W), .KSIN(10), .FAST(QR_SHORT), .SIN_MEM(SIN_MEM)) u_sc (
+            .clk, .rst(rst_q), .in_valid(qe_sc), .op(qe_cos), .x(uxe[gu]), .out_valid(u_sc_ov[gu]), .result(u_sc_y[gu]));
         // convert: FTOI / FTOU through one signed W+1-bit converter clamped after, ITOF / UTOF sign- / zero-extended,
         // TRUNC FLR CEIL RNDE through float_round (as alu_cluster)
         wire [W:0] fr; wire [W-1:0] i2f_o, rnd_o;
@@ -1486,10 +1573,18 @@ module shader_core_fs2 #(
         .iop_valid(1'b0), .iop_fn(4'd0), .v_iop(), .y_iop());
     // collectors: the 4 results of cycle i land in lanes 4k+i; a collector is full after the 4th cycle and is taken,
     // with the micro-op's meta (queued at the feed start), into ONE shared result queue (LUTRAM): one class
-    // per cycle, the longest-waiting class first. Quarter-rate micro-ops issue at most every 4th cycle, so a class's
-    // next results begin the cycle after its collector fills (slot 0 is overwritten then: a one-cycle wait keeps the
-    // old slot 0 in a shadow), and at most two collectors fill within two cycles — no collector waits more than one
-    // cycle (asserted). The queue head drains through the write port on a free cycle; up to QR_INF results per class
+    // per cycle, a waiting class first, then in the order QORD. Quarter-rate micro-ops issue at most every 4th cycle,
+    // so a class's next results begin the cycle after its collector fills at the earliest and then overwrite a slot
+    // per cycle: a collector that may still wait then keeps slot 0 in a shadow (a slot overwritten without one is
+    // asserted). A collector fills a fixed number of cycles after its micro-op's start (the unit's latency), so two
+    // classes fill together only where their latencies differ by 4 or more: with SFU 15, SIN / COS 12, convert 2,
+    // IMUL 3 at most two collectors fill within two cycles and none waits more than one cycle. QR_SHORT's SFU 13 and
+    // SIN / COS 9 let those two and one of the other two (which are one cycle apart, never together) fill in the same
+    // cycle, and the last of the three in the order waits two cycles. Taken in the order SFU, convert, IMUL, SIN / COS
+    // that is always SIN / COS, whose next micro-op cannot have started 4 cycles behind it then (the third class's
+    // start is in the way): it loses a slot only on a wait of one, like convert and IMUL, and the SFU never waits.
+    // (Every pattern of starts was searched for the slots each order needs.)
+    // The queue head drains through the write port on a free cycle; up to QR_INF results per class
     // exist (inf_*), so the queue (4 x QR_INF entries) never overflows, nor a collector's meta queue (QR_INF).
     wire [3:0] qc_ov = {int4_vm, u_cvt_ov[0], u_sc_ov[0], u_sfu_ov[0]};
     wire [3:0] qc_start = qr_start ? {x2_imul, x2_cvt, x2_sc, x2_sfu} : 4'd0;
@@ -1497,6 +1592,10 @@ module shader_core_fs2 #(
     wire [LW-1:0] qc_col [0:3]; wire [MW-1:0] qc_m [0:3];
     localparam int MQW = $clog2(QR_INF);            // a collector's meta queue: QR_INF entries
     localparam int RQD = 4*QR_INF, RQW = $clog2(RQD);   // the result queue: every class's QR_INF results
+    // the order collectors that filled together are taken in (place k's class at [2k +: 2], the first place first), and
+    // the classes whose collector has the shadow
+    localparam [7:0] QORD = QR_SHORT ? {2'd1, 2'd3, 2'd2, 2'd0} : {2'd3, 2'd2, 2'd1, 2'd0};
+    localparam [3:0] QSH  = QR_SHORT ? 4'b1110 : 4'b1111;
     genvar gc;
     generate for (gc = 0; gc < 4; gc = gc + 1) begin : QC
         wire [W-1:0] uy [0:3];
@@ -1506,6 +1605,7 @@ module shader_core_fs2 #(
         else begin assign uy[0] = u_imul_y[0]; assign uy[1] = u_imul_y[1]; assign uy[2] = u_imul_y[2]; assign uy[3] = u_imul_y[3]; end
         reg [1:0] cnt; reg [LW-1:0] col; reg full, waitq, sh_v; reg [4*W-1:0] sh0;
         reg [MW-1:0] mq [0:QR_INF-1]; reg [MQW-1:0] mq_wp, mq_rp;   // meta of the ops fed, in order (QR_INF in flight)
+        wire sh_w = QSH[gc] & qc_ov[gc] & (cnt == 2'd0) & full & ~qc_take[gc];   // the next stream overwrites slot 0 before the take
         always @(posedge clk) begin
             if (rst_q) begin cnt <= 2'd0; full <= 1'b0; waitq <= 1'b0; sh_v <= 1'b0; mq_wp <= '0; mq_rp <= '0; end
             else begin
@@ -1513,8 +1613,8 @@ module shader_core_fs2 #(
                 if (qc_ov[gc]) begin
                     cnt <= cnt + 2'd1;
                     if (cnt == 2'd3) full <= 1'b1;
-                    if (cnt == 2'd0 && full && !qc_take[gc]) sh_v <= 1'b1;   // the next stream overwrites slot 0 before the take
                 end
+                if (sh_w) sh_v <= 1'b1;
                 waitq <= full & ~qc_take[gc];
                 if (qc_take[gc]) begin full <= 1'b0; sh_v <= 1'b0; mq_rp <= mq_rp + MQW'(1); end
             end
@@ -1523,14 +1623,16 @@ module shader_core_fs2 #(
             if (qc_start[gc]) mq[mq_wp] <= x2_meta;
             if (qc_ov[gc]) begin
                 for (int k = 0; k < 4; k++) col[(4*k + cnt)*W +: W] <= uy[k];
-                if (cnt == 2'd0 && full && !qc_take[gc]) for (int k = 0; k < 4; k++) sh0[k*W +: W] <= col[(4*k)*W +: W];
             end
+            if (sh_w) for (int k = 0; k < 4; k++) sh0[k*W +: W] <= col[(4*k)*W +: W];
         end
         reg [LW-1:0] col_o;
         always @* begin col_o = col; if (sh_v) for (int k = 0; k < 4; k++) col_o[(4*k)*W +: W] = sh0[k*W +: W]; end
         assign qc_full[gc] = full; assign qc_wait[gc] = waitq; assign qc_col[gc] = col_o; assign qc_m[gc] = mq[mq_rp];
         // synthesis translate_off
-        always @(posedge clk) if (!rst_q && full && waitq && !qc_take[gc]) $fatal(1, "shader_core_fs2: collector %0d waited 2 cycles", gc);
+        // a slot of a collector that is still full overwritten without a shadow: slot 0 of a class that has none, or slot 1
+        always @(posedge clk) if (!rst_q && qc_ov[gc] && full && !qc_take[gc] && (cnt != 2'd0 || !QSH[gc]))
+            $fatal(1, "shader_core_fs2: collector %0d lost slot %0d", gc, cnt);
         // synthesis translate_on
     end endgenerate
     (* ram_style="distributed" *) reg [LW+MW+2-1:0] rq [0:RQD-1];   // {class, meta, result}: QR_INF results of each of the 4 classes
@@ -1538,8 +1640,8 @@ module shader_core_fs2 #(
     reg [1:0] rq_sel; reg rq_push;
     always @* begin
         rq_push = |qc_full; rq_sel = 2'd0; qc_take = 4'd0;
-        for (int c = 3; c >= 0; c--) if (qc_full[c]) rq_sel = 2'(c);
-        for (int c = 3; c >= 0; c--) if (qc_full[c] && qc_wait[c]) rq_sel = 2'(c);
+        for (int k = 3; k >= 0; k--) if (qc_full[QORD[2*k +: 2]]) rq_sel = QORD[2*k +: 2];
+        for (int k = 3; k >= 0; k--) if (qc_full[QORD[2*k +: 2]] && qc_wait[QORD[2*k +: 2]]) rq_sel = QORD[2*k +: 2];
         qc_take[rq_sel] = rq_push;
     end
     wire bw_q;                                                      // W takes the queue head
@@ -1557,7 +1659,7 @@ module shader_core_fs2 #(
     always @(posedge clk) if (!rst_q && rq_push && rq_cnt == (RQW+1)'(RQD) && !bw_q) $fatal(1, "shader_core_fs2: result queue overflow");
     always @(posedge clk) if (!rst_q && (inf_sfu > QIW'(QR_INF) || inf_sc > QIW'(QR_INF) || inf_cvt > QIW'(QR_INF) || inf_imul > QIW'(QR_INF)))
         $fatal(1, "shader_core_fs2: more than QR_INF quarter-rate micro-ops of a class in flight");
-    initial if (QR_INF != 2 && QR_INF != 4) $fatal(1, "shader_core_fs2: QR_INF is 2 or 4");
+    initial if (QR_INF != 2 && QR_INF != 4 && QR_INF != 8) $fatal(1, "shader_core_fs2: QR_INF is 2, 4 or 8");
     // synthesis translate_on
     // divider result (one in flight): the unit returns a warp's 16 lanes as 4 cycles of 4 (lanes 4k + i in cycle i, the
     // feed order), assembled here; the next IDIV waits for this write (inf_idiv) and for the unit (idiv_ready)
@@ -1682,7 +1784,7 @@ module shader_core_fs2 #(
 
     // ================================================================ W: the write port
     // scheduled results first (they never collide: the write slots were reserved at S), then one buffered result
-    wire cmp_gw  = vc[0] & ~cdl_setp;                               // SET (SETP goes to the predicate)
+    wire cmp_gw  = vc[0] & ~cdl_setp & ~cdl_late;                   // SET (SETP goes to the predicate; a late one writes later)
     wire sched_w = madd_gw | ldv_gw | cmp_gw | sdl_v;
     // the buffered classes decide one cycle AHEAD of their write (otherwise the result queue's head pointer -> its
     // LUTRAM -> the write bus into 48 register-file block RAMs and the 128 x 8 pending clears, and the TEX staging's
@@ -1698,17 +1800,32 @@ module shader_core_fs2 #(
     assign bw_imul = bw_q & (bw_qcls == 2'd3);
     assign bw_idiv = bw_free & ~bw_q & idiv_pend;
     assign bw_tex  = bw_free & ~bw_q & ~idiv_pend & tc_done[rs_rp];
-    reg  bn_v; reg [GAW-1:0] bn_a; reg [15:0] bn_l; reg [LW-1:0] bn_d;   // the buffered write decided now
+    reg  bn_v; reg [GAW-1:0] bn_a; reg [15:0] bn_l;                 // the buffered write decided now
     reg  w2_v; reg [GAW-1:0] w2_a; reg [15:0] w2_l; reg [LW-1:0] w2_d;   // ... written this cycle
+    reg  w2_b;                                                      // ... and it is a buffered one (not a late one-cycle result)
     always @* begin
-        bn_v = 1'b0; bn_a = '0; bn_l = 16'd0; bn_d = rq_h[LW-1:0];
-        if (bw_q)         begin bn_v = 1'b1; {bn_a, bn_l} = rq_h[LW +: MW]; bn_d = rq_h[LW-1:0]; end
-        else if (bw_idiv) begin bn_v = 1'b1; {bn_a, bn_l} = idiv_m; bn_d = idiv_y; end
-        else if (bw_tex)  begin bn_v = 1'b1; bn_a = {tm_w, tm_rd, tex_wc}; bn_l = tm_l; bn_d = tex_y; end
+        bn_v = 1'b0; bn_a = '0; bn_l = 16'd0;
+        if (bw_q)         begin bn_v = 1'b1; {bn_a, bn_l} = rq_h[LW +: MW]; end
+        else if (bw_idiv) begin bn_v = 1'b1; {bn_a, bn_l} = idiv_m; end
+        else if (bw_tex)  begin bn_v = 1'b1; bn_a = {tm_w, tm_rd, tex_wc}; bn_l = tm_l; end
     end
+    // WR_LATE: a late one-cycle result takes the same write register in the cycle before its reserved write cycle (no
+    // buffered result decides then: wb_busy[1] is set); it is a scheduled write — its scoreboard clear came from the
+    // delay line a cycle ahead, so it is not a buffered clear (w2_b).
+    // The value is ONE 4 : 1 select per bit: the result queue's head (also when nothing is decided), the divider's
+    // result, the TEX staging's row or the late line (the decisions exclude each other). The two select bits are kept
+    // as nets: merged into the data select they make it a 7-input function, two LUTs for each of the 384 bits
+    (* keep = "true" *) wire [1:0] w2_s = {bw_tex | lt_n, bw_idiv | lt_n};
     always @(posedge clk) begin
-        if (rst_q) w2_v <= 1'b0; else w2_v <= bn_v;
-        w2_a <= bn_a; w2_l <= bn_l; w2_d <= bn_d;
+        if (rst_q) begin w2_v <= 1'b0; w2_b <= 1'b0; end else begin w2_v <= bn_v | lt_n; w2_b <= bn_v; end
+        w2_a <= lt_n ? {mdl_w[MADD_LAT-2], mdl_a[MADD_LAT-2]} : bn_a;
+        w2_l <= lt_n ? mdl_l[MADD_LAT-2] : bn_l;
+        case (w2_s)
+            2'b00:   w2_d <= rq_h[LW-1:0];
+            2'b01:   w2_d <= idiv_y;
+            2'b10:   w2_d <= tex_y;
+            default: w2_d <= lt_q;
+        endcase
     end
     always @* begin
         gpr_we = 1'b0; gpr_wa = '0; gpr_wl = 16'd0; gpr_wd = y_madd;
@@ -1717,20 +1834,24 @@ module shader_core_fs2 #(
         else if (cmp_gw)      begin gpr_we = 1'b1; gpr_wa = {cdl_w, cdl_a}; gpr_wl = cdl_l; gpr_wd = y_cmp; end
         else if (sdl_v)       begin gpr_we = 1'b1; gpr_wa = {sdl_w, sdl_a}; gpr_wl = sdl_l; gpr_wd = sdl_y; end
         else if (w2_v)        begin gpr_we = 1'b1; gpr_wa = w2_a; gpr_wl = w2_l; gpr_wd = w2_d; end
-        bw_v = w2_v; {bw_w, bw_a} = w2_a;
+        bw_v = w2_v & w2_b; {bw_w, bw_a} = w2_a;
         // scheduled results clear the scoreboard one cycle before the write
         ec_v = 1'b0; ec_w = '0; ec_a = '0;
         if (mdl_v[MADD_LAT-2] & (mdl_t[MADD_LAT-2] == 2'd0)) begin ec_v = 1'b1; ec_w = mdl_w[MADD_LAT-2]; ec_a = mdl_a[MADD_LAT-2]; end
         else if (l2_v[L2-2]) begin ec_v = 1'b1; ec_w = l2_w[L2-2]; ec_a = l2_a[L2-2]; end
-        else if (x2_valid & (x2_cmp | x2_one)) begin ec_v = 1'b1; ec_w = x2_w; ec_a = {x2_rd, x2_wc}; end
+        else if (x2_valid & (x2_cmp | x2_one) & ~x2_lw) begin ec_v = 1'b1; ec_w = x2_w; ec_a = {x2_rd, x2_wc}; end
     end
     // synthesis translate_off
     always @(posedge clk) if (!rst_q && (3'(madd_gw) + 3'(ldv_gw) + 3'(cmp_gw) + 3'(sdl_v) > 3'd1))
         $fatal(1, "shader_core_fs2: two scheduled results in one write cycle");
     always @(posedge clk) if (!rst_q && w2_v && sched_w)
         $fatal(1, "shader_core_fs2: a buffered write (decided a cycle ahead) collides with a scheduled one");
-    always @(posedge clk) if (!rst_q && (3'(mdl_v[MADD_LAT-2] & (mdl_t[MADD_LAT-2] == 2'd0)) + 3'(l2_v[L2-2]) + 3'(x2_valid & (x2_cmp | x2_one)) > 3'd1))
+    always @(posedge clk) if (!rst_q && (3'(mdl_v[MADD_LAT-2] & (mdl_t[MADD_LAT-2] == 2'd0)) + 3'(l2_v[L2-2]) + 3'(x2_valid & (x2_cmp | x2_one) & ~x2_lw) > 3'd1))
         $fatal(1, "shader_core_fs2: two scoreboard clears in one cycle");
+    always @(posedge clk) if (!rst_q && lt_n && bn_v)
+        $fatal(1, "shader_core_fs2: a late one-cycle result and a buffered one take the write register in one cycle");
+    always @(posedge clk) if (!rst_q && x2_valid && x2_lw && (au_r || x2_madd || x2_tgt != 2'd0))
+        $fatal(1, "shader_core_fs2: a late one-cycle result beside a multiply-add step in the delay line's entry");
     always @(posedge clk) if (!rst_q && v_div && idiv_pend && !bw_idiv) $fatal(1, "shader_core_fs2: divider result overrun");
     always @(posedge clk) if (!rst_q && au_r && x2_valid && (x2_madd || x2_ldv || x2_mk != MK_N))
         $fatal(1, "shader_core_fs2: a multiply-add micro-op or an LDV in X2 beside an LDV's automatic second step");

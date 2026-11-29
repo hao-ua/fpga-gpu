@@ -1,0 +1,78 @@
+// fs2_wrlate — one-cycle results behind multiply-adds that hold the write cycles they would take (the core's WR_LATE):
+// every kind of one-cycle operation (MOV MOVI LDP, LDV of a built-in, SEL, the integer operations) and the compares
+// (MIN MAX SET) issued right behind independent vec4 multiply-adds, so some of their components find the write cycle
+// 3 after their issue taken and are written at the multiply-add's latency instead; such results are read at once
+// (RAW), written again (WAW), written with partial masks, under a partial lane mask (IF / ELSE) and as the last
+// writes before END. The bench compares every register and requires that late writes happened.
+// Golden: python3 tools/isa64.py fs2 tests/fs2_wrlate.sasm
+LDV    r1, 8                         // gl_FragCoord per lane
+LDV    r2, 9.wzyx
+LDP    r3, 0
+LDP    r4, 1
+FTOI   r6, r1                        // per-lane integers
+MOVI   r7.x, #3
+MOVI   r7.yzw, #5
+// the 1-cycle path behind multiply-adds
+MAD    r8, r1, r3, r4
+MOV    r9, r1.wzyx
+MAD    r10, r1.yxwz, r4, r3
+LDP    r11, 2
+MOV    r12, -r2
+MAD    r13, r2, r3, r1
+MOVI   r14, #1.25
+LDV    r15, 8.yxwz
+LDV    r16, 10
+MAD    r17, r1, r1, r4
+MOV    r9.xz, r4.yw                  // WAW on a register written just above, partial mask
+ADD    r18, r9, r11                  // RAW on those results
+MUL    r19, r12, r14
+ADD    r19, r19, r15
+// the compares and SEL behind multiply-adds
+MAD    r20, r3, r4, r1
+MIN    r21, r1, r2.yxwz
+MAX    r22, r1, r4
+MAD    r23, r1.zwxy, r3, r4
+SET    SGE, r24, r1.yxwz, r3
+SET    SLT, r24.xz, r1.xz, r4.xz     // WAW on a compare's result
+SEL    r25, r24, r21, r22
+SEL    r25.yw, r24.x, r1.yw, r2.x
+MAD    r26, r21, r22, r25            // RAW on compare / select results
+// the integer operations behind multiply-adds
+MAD    r27, r1, r4, r3
+IADD   r28, r6, r7
+ISUB   r29, r6, r7.yxwz
+MAD    r27, r27, r3, r4
+ISLT   r30.x, r6.x, r7.y
+ISGE   r30.y, r6.y, r7.y
+ISEQ   r30.z, r28.z, r28.z
+ISNE   r30.w, r28.x, r29.x
+IADD   r28, r28, r29                 // RAW / WAW
+// under a partial lane mask: the lanes written are the active ones of the issue
+SETP   SLT, r1.x, r3.x
+IF     L_a
+  MAD   r8, r8, r3, r4
+  MOV   r9, r1
+  LDP   r11, 3
+  MOVI  r14.xw, #2
+  MIN   r21, r21, r4
+  MAD   r13, r13, r4, r3
+  SEL   r25.xz, r24.y, r2.xz, r1.z
+  IADD  r29.zw, r29.zw, r7.xy
+L_a:
+ELSE   L_b
+  MAD   r10, r10, r4, r3
+  MOV   r12, r2.x
+  IADD  r28.xy, r28.xy, r7.yx
+  MAX   r22.zw, r22.zw, r3.x
+  MAD   r17, r17, r3, r4
+  LDV   r15.yz, 8.xw
+  SET   SNE, r24.yw, r1.yw, r1.xw
+L_b:
+ENDIF
+// the last writes before END
+MAD    r31, r26, r3, r19
+MOV    r0, r2.yxwz
+LDP    r0.w, 3.x
+MOVI   r5, #0.5
+STO    r26
+END

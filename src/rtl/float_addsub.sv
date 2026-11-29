@@ -7,7 +7,9 @@
 //     the FS core (the hazard-stall bottleneck) is FP16 -> madd 6, dp4 9 (~17%).
 //   FP24 (MAN_W>=11): 5 stages (original) — its wider mantissa + the high-fanout
 //     interp dot4 don't close when fused (measured WNS -1.14), so FP24 stays 5.
-// Both structures are BIT-IDENTICAL (same logic, different register count).
+//   FP24 with TWO_PATH: 3 stages — order | align + add in one DSP48, beside it the near path's subtract and
+//     leading-zero count | normalise + round + pack, the far and the near path side by side.
+// All structures are BIT-IDENTICAL (same results, different register count).
 `default_nettype none
 module float_addsub #(
     parameter int EXP_W = 5,
@@ -15,7 +17,14 @@ module float_addsub #(
     // FP24 only (the 5-stage structure): the alignment shift on a DSP48 — the smaller significand times 2^(SIG+3-sh);
     // the product's top WM bits are the shifted value and its low SIG bits the lost ones (the sticky). The product
     // register is the align stage's register. Bit-identical; 1 DSP for the right-shift barrel and the sticky mask.
-    parameter bit DSP_ALIGN = 1'b0
+    parameter bit DSP_ALIGN = 1'b0,
+    // FP24 only: 3 stages. The alignment and the add are one DSP48 (the larger significand plus the smaller one
+    // times +-2^(SIG+3-sh), exact), so the long shift and the carry chain share a stage. The normalisation never
+    // needs a long shift and a rounding together: FAR (an addition, or exponents two or more apart) shifts by one
+    // place at most and rounds; NEAR (a subtraction of exponents at most one apart that cancels two or more leading
+    // bits) is exact — its own subtract and leading-zero count run beside the DSP, the shift alone in the last stage.
+    // 1 DSP per adder (DSP_ALIGN is not looked at).
+    parameter bit TWO_PATH = 1'b0
 )(
     input  wire                 clk,
     input  wire                 rst,
@@ -32,9 +41,10 @@ module float_addsub #(
     localparam int BIAS  = (1 << (EXP_W-1)) - 1;
     localparam int INF_E = (1 << EXP_W) - 1;
     localparam int WM    = SIG + 4;                 // carry + SIG + G,R,S
-    // >>> ADDSUB LATENCY POLICY (source of truth) <<< FP16 (MAN_W<=10)=3, FP24=5.
+    // >>> ADDSUB LATENCY POLICY (source of truth) <<< FP16 (MAN_W<=10)=3, FP24=5, FP24 with TWO_PATH=3.
     // Consumers matching delay lines replicate this one expression as ADDSUB_LAT; keep in sync.
-    localparam int STAGES = (MAN_W <= 10) ? 3 : 5;
+    localparam bit TP = TWO_PATH && (MAN_W > 10);
+    localparam int STAGES = (MAN_W <= 10 || TP) ? 3 : 5;
     localparam [W-1:0] QNAN = {1'b0, {EXP_W{1'b1}}, 1'b1, {(MAN_W-1){1'b0}}};
 
     assign in_ready = 1'b1;
@@ -86,7 +96,82 @@ module float_addsub #(
     wire [WM-1:0]  small_in = small_a | {{(WM-1){1'b0}}, stick_lost};
 
     generate
-    if (STAGES == 3) begin : g3
+    if (TP) begin : g2p
+        localparam int SHW = $clog2(WM+1);
+        localparam int XW  = WM + SIG;              // the exact sum: the WM mantissa bits and the SIG bits below them
+        localparam int LZW = $clog2(SIG+2);
+        function automatic [SHW-1:0] shc(input [EXP_W:0] d);            // the shift count: the exponent difference, SIG+3 at most
+            shc = (d > (SIG+3)) ? SHW'(SIG+3) : d[SHW-1:0];
+        endfunction
+        function automatic [LZW-1:0] clzn(input [SIG:0] v);             // leading zeros of the near difference
+            integer i; logic done;
+            clzn = LZW'(SIG+1); done = 0;
+            for (i = SIG; i >= 0; i = i-1)
+                if (!done && v[i]) begin clzn = LZW'(SIG - i); done = 1; end
+        endfunction
+        // ---- with stage 0: the shift count and the near class for both orders, beside the magnitude compare ----
+        wire [EXP_W:0] d_ab = {1'b0, e_a} - {1'b0, e_b}, d_ba = {1'b0, e_b} - {1'b0, e_a};
+        reg [SHW-1:0] sh0; reg near0, d1_0;
+        always @(posedge clk) begin
+            sh0   <= a_ge ? shc(d_ab) : shc(d_ba);
+            near0 <= (s_a != s_b) & (a_ge ? (d_ab <= 1) : (d_ba <= 1));
+            d1_0  <= a_ge ? (d_ab == 1) : (d_ba == 1);
+        end
+        // ---- Stage 1, far: X = {big_m, SIG zeros} +- sssig * 2^(SIG+3-sh), exact, in one DSP48. Its top WM bits with the
+        //      OR of its low SIG bits in the last place are the 5-stage structure's sum (the lost bits jammed into the
+        //      sticky before the add / subtract give the same value); that OR is "the low sh - 3 bits of sssig are not
+        //      all zero", found beside the DSP ----
+        function automatic [SIG+4:0] ohf(input [SHW-1:0] s, input neg);   // +-2^(SIG+3-s): bit SIG+3-s, and every bit above it when negative
+            for (int j = 0; j <= SIG+4; j++) ohf[j] = (int'(s) == (SIG+3) - j) | (neg & (int'(s) > (SIG+3) - j));
+        endfunction
+        wire signed [SIG+4:0] ohs = $signed(ohf(sh0, ~same0));
+        wire signed [SIG:0]   sms = $signed({1'b0, sssig0});
+        wire signed [XW:0]    bgs = $signed({2'b00, sbsig0, 3'b000, {SIG{1'b0}}});
+        (* use_dsp = "yes" *) reg signed [XW:0] xs;
+        wire [SIG-1:0] lmask = (sh0 > 3) ? ~({SIG{1'b1}} << (sh0 - 3)) : {SIG{1'b0}};
+        reg xl1;
+        // ---- Stage 1, near: exponents at most one apart, a subtraction: exact in SIG + 1 bits ----
+        wire [SIG:0] nd = {sbsig0, 1'b0} - (d1_0 ? {1'b0, sssig0} : {sssig0, 1'b0});
+        reg [SIG:0] nd1; reg [LZW-1:0] nlz1; reg nsel1, nzero1;
+        reg              v1, sres1, nan1, inf1, infsign1, bothzero1;
+        reg [EXP_W-1:0]  ebig1;
+        always @(posedge clk) begin
+            v1<=v0; sres1<=sbig0; ebig1<=ebig0; nan1<=nan0; inf1<=inf0; infsign1<=infsign0; bothzero1<=bothzero0;
+            xs  <= bgs + ohs * sms;
+            xl1 <= |(sssig0 & lmask);
+            nd1 <= nd; nlz1 <= clzn(nd);
+            nsel1  <= near0 & ~nd[SIG] & ~nd[SIG-1] & (|nd);            // two or more leading bits cancelled
+            nzero1 <= near0 & ~(|nd);                                   // exact cancellation: +0
+        end
+        // ---- Stage 2, far: at most one place either way, round (RNE); the exponent's four values (ebig - 1 .. ebig + 2)
+        //      and their range checks beside the mantissa, selected by the carry, the top bit and the round's carry ----
+        wire [WM-1:0] mant1 = {xs[SIG+1 +: WM-1], xs[SIG] | xl1};
+        wire carry = mant1[WM-1], top = mant1[WM-2];
+        wire [MAN_W-1:0] man_n = carry ? mant1[SIG+2:4] : top ? mant1[SIG+1:3] : mant1[SIG:2];
+        wire g  = carry ? mant1[3] : top ? mant1[2] : mant1[1];
+        wire rs = carry ? (|mant1[2:0]) : top ? (|mant1[1:0]) : mant1[0];
+        wire roundup = g & (rs | man_n[0]);
+        wire [MAN_W-1:0] man_f = man_n + MAN_W'(roundup);              // all zeros when the round carries out
+        wire carry2 = roundup & (&man_n);
+        wire [1:0] ek = (carry ? 2'd2 : top ? 2'd1 : 2'd0) + 2'(carry2);
+        wire signed [EXP_W+2:0] ebig_s = $signed({3'b000, ebig1});
+        wire signed [EXP_W+2:0] exp_f = ebig_s + $signed({1'b0, ek}) - 1;
+        wire [W-1:0] far_r = (exp_f >= INF_E) ? {sres1, {EXP_W{1'b1}}, {MAN_W{1'b0}}}
+                           : (exp_f <= 0)     ? {sres1, {(W-1){1'b0}}}
+                           :                    {sres1, exp_f[EXP_W-1:0], man_f};
+        // ---- Stage 2, near: the shift alone (the bits below the difference are zeros: nothing to round) ----
+        wire [SIG:0] nn = nd1 << nlz1;
+        wire signed [EXP_W+2:0] exp_nn = ebig_s - $signed({1'b0, nlz1});
+        wire [W-1:0] near_r = (exp_nn <= 0) ? {sres1, {(W-1){1'b0}}} : {sres1, exp_nn[EXP_W-1:0], nn[SIG-1:1]};
+        always @(posedge clk) begin
+            out_valid <= v1 & ~rst;
+            if (nan1) result<=QNAN;
+            else if (inf1) result<={infsign1,{EXP_W{1'b1}},{MAN_W{1'b0}}};
+            else if (nzero1|bothzero1) result<={(W){1'b0}};
+            else if (nsel1) result<=near_r;
+            else result<=far_r;
+        end
+    end else if (STAGES == 3) begin : g3
         // ---- FP16: Stage 1 = align+add fused ----
         reg              v1, sres1, nan1, inf1, infsign1, bothzero1, iszero1;
         reg [EXP_W-1:0]  ebig1;

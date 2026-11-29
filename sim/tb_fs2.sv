@@ -9,6 +9,10 @@
 //   texture-unit model below (tmu_model2, = isa64.tex_model; random ready and latency 3..TEXLAT, default 40).
 //   +OUTONLY: compare only the program's outputs (colour, depth, kill), not the registers — for compiled shaders,
 //   whose unused lanes (a vec3's .w) hold undefined values that the approximate SFU models need not reproduce.
+//   +WLSTAT: at the end, the one-cycle results written late (WR_LATE)
+//   +QRSTAT: at the end, per quarter-rate class (SFU, SIN / COS, convert, IMUL): its micro-ops, the times its collector
+//   waited one / two cycles for the result queue, and the times its shadow kept a slot the next micro-op overwrote —
+//   what a program reached of the collectors' cases. +QRLOG: every quarter-rate start with its cycle and class.
 `default_nettype none
 module tb_fs2;
     localparam int EXP_W = 7, MAN_W = 16, W = 1 + EXP_W + MAN_W, TW = 4 * W, LW = 16 * W, RW = 16 * TW;
@@ -51,7 +55,20 @@ module tb_fs2;
     shader_core_fs2 #(.EXP_W(EXP_W), .MAN_W(MAN_W), .NWARP(NWARP), .NPARAM(NPARAM), .STO2(STO2), .TEX2(TEX2), .LDV_MODE(LDVM),
         .XSFU(1'b1), .XCLAMP(1'b1),
 `ifdef TB_QRINF2
-        .QR_INF(2),                              // -Defines TB_QRINF2: two quarter-rate micro-ops in flight per class
+        .QR_INF(2),                              // -Defines TB_QRINF2 / TB_QRINF4: two / four quarter-rate micro-ops in flight
+`elsif TB_QRINF4                                 // per class (the core's default: 8, the board's)
+        .QR_INF(4),
+`endif
+`ifdef TB_ADD5
+        .ADD3(1'b0),                             // -Defines TB_ADD5: the 5-stage adders (the multiply-add 8)
+`endif
+`ifdef TB_QRSHORT
+        .QR_SHORT(1'b1),                         // -Defines TB_QRSHORT: the SFU path 13 and SIN / COS 9 stages from the feed
+`endif
+`ifdef TB_WRLATE0
+        .WR_LATE(0),                             // -Defines TB_WRLATE0: a one-cycle operation waits for its own write cycle
+`elsif TB_WRLATE2
+        .WR_LATE(2),                             // -Defines TB_WRLATE2: the compares' results take the late write cycle too
 `endif
 `ifdef TB_ADDDSP
         .ADD_DSP(1'b1)
@@ -97,6 +114,30 @@ module tb_fs2;
             for (int c = 0; c < 4; c++)
                 gpr_of[(l*4+c)*W +: W] = dut.gpr_peek(l, w*128 + r*4 + c);
     endfunction
+
+    // the quarter-rate collectors' counts (+QRSTAT) and starts (+QRLOG)
+    int qs_n [0:3], qs_w1 [0:3], qs_w2 [0:3], qs_sh [0:3]; int qs_cyc = 0; bit qs_log;
+    wire [3:0] qs_full = {dut.QC[3].full, dut.QC[2].full, dut.QC[1].full, dut.QC[0].full};
+    wire [3:0] qs_wait = {dut.QC[3].waitq, dut.QC[2].waitq, dut.QC[1].waitq, dut.QC[0].waitq};
+    wire [3:0] qs_shw  = {dut.QC[3].sh_w, dut.QC[2].sh_w, dut.QC[1].sh_w, dut.QC[0].sh_w};
+    initial begin qs_log = $test$plusargs("QRLOG"); for (int c = 0; c < 4; c++) begin qs_n[c] = 0; qs_w1[c] = 0; qs_w2[c] = 0; qs_sh[c] = 0; end end
+    always @(posedge clk) if (!rst) begin
+        qs_cyc <= qs_cyc + 1;
+        if (qs_log && dut.qr_start) $display("QRLOG %0d %b", qs_cyc, dut.qc_start);
+        for (int c = 0; c < 4; c++) begin
+            if (dut.qc_start[c]) qs_n[c] <= qs_n[c] + 1;
+            if (qs_full[c] && !qs_wait[c] && !dut.qc_take[c]) qs_w1[c] <= qs_w1[c] + 1;
+            if (qs_full[c] && qs_wait[c] && !dut.qc_take[c]) qs_w2[c] <= qs_w2[c] + 1;
+            if (qs_shw[c]) qs_sh[c] <= qs_sh[c] + 1;
+        end
+    end
+
+    // the one-cycle results written late (the core's WR_LATE), by path: the 1-cycle path's / the compares'. +WLSTAT
+    // prints the counts; tests/fs2_wrlate must produce them (otherwise it tests nothing)
+    int wl_one = 0, wl_cmp = 0;
+    always @(posedge clk) if (!rst && dut.x2_valid && dut.x2_lw) begin
+        if (dut.x2_cmp) wl_cmp <= wl_cmp + 1; else wl_one <= wl_one + 1;
+    end
 
     initial begin
         string prog; int tol, n, err, cyc, act, nw, nout, pre_k; bit outonly;
@@ -190,7 +231,15 @@ module tb_fs2;
         if (nout < nw) begin $display("FAIL: FS2 core watchdog at %0d cyc (%0d of %0d warps)", cyc, nout, nw); $display("TB_FAIL tb_fs2 %s", prog); $finish; end
         @(posedge clk); @(posedge clk);
         if (!idle) begin err++; $display("  core not idle after the retire"); end
+        if ($test$plusargs("WLSTAT") || prog == "fs2_wrlate")
+            $display("WLSTAT one-cycle results written late: the 1-cycle path's %0d, the compares' %0d", wl_one, wl_cmp);
+        if (prog == "fs2_wrlate" && ((dut.WR_LATE >= 1 && wl_one < 8) || (dut.WR_LATE >= 2 && wl_cmp < 2))) begin
+            err++; $display("  fs2_wrlate: too few late writes for the program to test them");
+        end
         $display("FS2 %s: %0d instr, %0d warp(s) finished in %0d cyc, errors = %0d (tolerance %0d ULP)", prog, n, nw, cyc, err, tol);
+        if ($test$plusargs("QRSTAT"))
+            for (int c = 0; c < 4; c++)
+                $display("QRSTAT class %0d: %0d micro-ops, collector waits of one cycle %0d, of two %0d, shadow used %0d", c, qs_n[c], qs_w1[c], qs_w2[c], qs_sh[c]);
         if (err == 0) $display("TB_PASS tb_fs2 %s", prog); else $display("TB_FAIL tb_fs2 %s", prog);
         $finish;
     end

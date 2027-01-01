@@ -277,7 +277,7 @@ RTL8211E gigabit PHYs and HDMI sockets. It is one design, not the two boards' co
   controller's input clock (twice `CLK_MHZ`) and 200 MHz for the delay elements and the video clock generator
   (`src/rtl/k7_clk_mig.sv`).
 
-**Status:** it runs on the board, with the `host/fb` tools and the Windows libraries.
+**Status:** it runs on the board, with the `host/fb` tools, the Windows libraries and the Linux driver.
 
 - The Windows libraries (`host/win`) read STATUS flags bit 29 and take both kinds of allocation, the vertex side's
   buffers and the pixel side's images, from the one heap that STATUS words 71 and 72 describe. On two boards they keep
@@ -286,7 +286,7 @@ RTL8211E gigabit PHYs and HDMI sockets. It is one design, not the two boards' co
   launchers in `host/win` set this board's address without a lease when the environment gives none. The libraries'
   statistics give the board's times in thousands of its clock cycles.
 - The Linux driver (`host/linux`) reads the same flag and the same two words. Load it with `ip=192.168.1.11` (or the
-  leased address). It is tested against a model of the board, not yet on the board ([LINUX.md](LINUX.md#6-status)).
+  leased address). Its test results are in [LINUX.md](LINUX.md#6-status).
 - The `host/fb` tools take the board's address and clock from the environment: `GPU2_IP=192.168.1.11` and
   `GPU2_CLK_MHZ=190`, the build's clock, which turns the cycle counters into milliseconds. Their fixed resource
   addresses all lie inside the one heap.

@@ -98,11 +98,12 @@ static void close_bo(int fd, uint32_t handle)
 	ioctl(fd, DRM_IOCTL_GEM_CLOSE, &c);
 }
 
-/* test 4: ROUNDS times, a SIDE x SIDE image filled, copied COPIES times and closed; then a buffer of its size, whose
- * last TAIL bytes are written; the copy must hold the fill colour everywhere */
+/* test 4: ROUNDS times, a SIDE x SIDE image filled, copied COPIES times and closed; then, while the copies still run, a
+ * buffer of its size, whose last TAIL bytes are written; the copy must hold the fill colour everywhere */
 #define SIDE	512
 #define ROUNDS	32
-#define COPIES	8
+#define COPIES	16		/* about 10 ms of work */
+#define CLOSE_US	1000		/* the kernel frees a closed object in a worker: the time that takes */
 #define TAIL	(64 * 1024)
 #define CHUNK	1024
 static void test_sides(int fd)
@@ -153,6 +154,7 @@ static void test_sides(int fd)
 		bos[1] = dst.handle;
 		errs += submit(fd, cmds, n, bos, 2, NULL) != 0;
 		close_bo(fd, src.handle);
+		usleep(CLOSE_US);
 
 		if (ioctl(fd, DRM_IOCTL_FPGAGPU_BO_CREATE, &buf)) {
 			errs++;

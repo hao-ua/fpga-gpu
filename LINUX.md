@@ -9,8 +9,8 @@ The GPU under Linux:
 It drives both designs, and finds out which one answers:
 - the **two-board** design, on which it was developed: on boards A 166 / B 162 dEQP-GLES2 passes 17 275 of its 17 775
   cases, with 8 failures (section 6);
-- the **one-chip** Kintex-7 design. Its kernel module is tested against a model of the board, not yet on the board
-  itself (section 6).
+- the **one-chip** Kintex-7 design, on which the test programs, an X desktop and OpenArena run. dEQP has not been run on
+  it (section 6).
 
 "Board A" and "board B" below are the two sides of the GPU. On one chip, board A is its geometry side and board B its
 pixel side.
@@ -248,10 +248,16 @@ The Mesa README says how to build them.
 
 ## 6. Status
 
-**One-chip design:** the kernel module passes its tests against a model of the board's protocol, with the kernel's memory
-and lock checkers on: `fpgagpu_selftest`, a full heap, a lost FENCE event, a board restart, KMS flips, four processes at
-once, unloading and loading again. The Mesa driver needed no functional change for it. Neither has run on the board yet,
-so there are no conformance or speed results for this design.
+**One-chip design**, on `k7_b11_190`:
+
+- **Test programs:** `fpgagpu_selftest`, `fg_egl_clear`, `fg_egl_draw`, `fg_egl_gl`, `fg_egl_threads` and `fg_kms_flip`
+  pass. The Mesa driver needed no functional change for this design.
+- **Kernel module:** a full heap, KMS flips, four processes at once, and unloading and loading again pass on the board.
+  They also pass against a model of the board's protocol with the kernel's memory and lock checkers on, where a lost
+  FENCE event was tested too. Recovery from a board restart was exercised on the board through the `restarted` parameter.
+- **Desktop:** XFCE through LightDM, 1280×800.
+- **OpenArena:** the `demo088-test1` timedemo runs at 23.9 fps in an 800×600 window of that desktop.
+- **Conformance:** dEQP has not been run on this design.
 
 **Two-board design:**
 

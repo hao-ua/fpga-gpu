@@ -484,6 +484,112 @@ fg_vs_eval_create(nir_shader *s, struct fg_vs_eval *ev)
    }
 }
 
+/* where each varying's fourth component comes from. Only a store every vertex makes counts (one at the top level), and
+ * only when it is the component's one store */
+static void
+fg_vs_w_find(nir_shader *s, struct fg_vs_eval *ev)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   uint64_t seen = 0;
+
+   if (!impl || s->info.stage != MESA_SHADER_VERTEX)
+      return;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         nir_intrinsic_instr *in, *ld;
+         unsigned loc, c0, from = FG_W_ANY;
+         nir_scalar v;
+
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         in = nir_instr_as_intrinsic(instr);
+         if (in->intrinsic != nir_intrinsic_store_output)
+            continue;
+         if (!nir_src_is_const(in->src[1]) || nir_src_as_uint(in->src[1])) {
+            memset(ev->w_from, FG_W_ANY, sizeof(ev->w_from)); /* a computed index: any varying's */
+            return;
+         }
+         loc = nir_intrinsic_io_semantics(in).location;
+         c0 = nir_intrinsic_component(in);
+         if (loc >= ARRAY_SIZE(ev->w_from) || c0 + in->src[0].ssa->num_components != 4 ||
+             !(nir_intrinsic_write_mask(in) >> (3 - c0) & 1))
+            continue;
+         v = nir_scalar_resolved(in->src[0].ssa, 3 - c0);
+         if (v.def->bit_size != 32 || block->cf_node.parent != &impl->cf_node || (seen >> loc & 1)) {
+            from = FG_W_ANY;
+         } else if (nir_scalar_is_const(v)) {
+            from = nir_scalar_as_float(v) == 1.0 ? FG_W_ONE : FG_W_ANY;
+         } else if (nir_scalar_is_intrinsic(v)) {
+            ld = nir_def_as_intrinsic(v.def);
+            if (ld->intrinsic == nir_intrinsic_load_input && nir_src_is_const(ld->src[0]) &&
+                !nir_src_as_uint(ld->src[0]) && nir_intrinsic_component(ld) + v.comp == 3)
+               from = FG_W_ATTRIB + nir_intrinsic_base(ld);
+         }
+         seen |= BITFIELD64_BIT(loc);
+         ev->w_from[loc] = (uint8_t)from;
+      }
+   }
+}
+
+/* ------------------------------------------------------------------ projective texture reads */
+
+/* the varying whose fourth component is this source, or -1 */
+static int
+fg_w_of_varying(nir_def *def)
+{
+   nir_scalar v = nir_scalar_resolved(def, 0);
+   nir_intrinsic_instr *in;
+   nir_src *off;
+   unsigned loc;
+
+   if (!nir_scalar_is_intrinsic(v))
+      return -1;
+   in = nir_def_as_intrinsic(v.def);
+   if (in->intrinsic != nir_intrinsic_load_input && in->intrinsic != nir_intrinsic_load_interpolated_input)
+      return -1;
+   off = nir_get_io_offset_src(in);
+   loc = nir_intrinsic_io_semantics(in).location;
+   if (!off || !nir_src_is_const(*off) || nir_src_as_uint(*off) || loc >= 64 ||
+       nir_intrinsic_component(in) + v.comp != 3)
+      return -1;
+   return (int)loc;
+}
+
+/* the reads divided by a varying's fourth component: a plain read where w_one says it is 1; returns the others'
+ * varyings */
+static uint64_t
+fg_fs_projectors(nir_shader *s, uint64_t w_one)
+{
+   uint64_t proj = 0;
+
+   nir_foreach_function_impl(impl, s) {
+      bool changed = false;
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            nir_tex_instr *tex;
+            int i, loc;
+
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            tex = nir_instr_as_tex(instr);
+            i = nir_tex_instr_src_index(tex, nir_tex_src_projector);
+            loc = i < 0 ? -1 : fg_w_of_varying(tex->src[i].src.ssa);
+            if (loc < 0)
+               continue;
+            if (w_one >> loc & 1) {
+               nir_tex_instr_remove_src(tex, i);
+               changed = true;
+            } else {
+               proj |= BITFIELD64_BIT(loc);
+            }
+         }
+      }
+      nir_progress(changed, impl, nir_metadata_control_flow);
+   }
+   return proj;
+}
+
 /* ------------------------------------------------------------------ fragment programs that copy */
 
 /* a texture coordinate that is a varying's component as it is, or its fract() (lowered: a - floor(a), a + -floor(a)) */
@@ -617,14 +723,19 @@ fg_fs_copy_find(nir_shader *s, struct fg_fs_copy *c)
    c->ok = true;
 }
 
-void fg_nir_lower(nir_shader *s, struct fg_vs_eval *ev, struct fg_fs_copy *copy)
+void fg_nir_lower(nir_shader *s, struct fg_vs_eval *ev, struct fg_fs_copy *copy, uint64_t w_one, uint64_t *proj)
 {
    bool progress;
 
    NIR_PASS(_, s, nir_lower_io, nir_var_shader_in | nir_var_shader_out, fg_type_size, (nir_lower_io_options)0);
    if (s->info.stage == MESA_SHADER_FRAGMENT) {
       nir_lower_tex_options t;
+      uint64_t p;
 
+      NIR_PASS(_, s, nir_lower_vars_to_ssa);
+      p = fg_fs_projectors(s, w_one);
+      if (proj)
+         *proj = p;
       memset(&t, 0, sizeof(t));
       t.lower_txp = ~0u; /* the TMU has no projection */
       NIR_PASS(_, s, nir_lower_tex, &t);
@@ -648,9 +759,12 @@ void fg_nir_lower(nir_shader *s, struct fg_vs_eval *ev, struct fg_fs_copy *copy)
    NIR_PASS(_, s, nir_opt_dce);
 
    /* the last SSA form: a vertex program's position and varyings, for working out on the CPU what a draw can cover
-    * and whether it is a copy; whether a fragment program is one */
-   if (ev)
+    * and whether it is a copy, and where the varyings' fourth components come from; whether a fragment program is a
+    * copy */
+   if (ev) {
       fg_vs_eval_create(s, ev);
+      fg_vs_w_find(s, ev);
+   }
    if (copy)
       fg_fs_copy_find(s, copy);
 

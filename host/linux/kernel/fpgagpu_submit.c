@@ -6,12 +6,13 @@
  * SUBMIT takes a stream of commands in the BATCH sub-message format ({u8 type, u8 flags, u16 bytes, body padded to 4}),
  * checks every one (an exact list of types, and every board handle a command names must belong to one of the
  * submission's BOs, of the right kind), packs them into BATCH datagrams in order (a command too long for a BATCH goes
- * alone), and appends a FENCE. The board bounds-checks everything it reaches through a handle, and only the kernel
+ * alone), and appends a fence. The board bounds-checks everything it reaches through a handle, and only the kernel
  * creates and destroys handles, so a process reaches only its own memory. The whole stream goes under one lock: the
  * hardware has one render context, and a frame's commands must not be interleaved with another process's.
  *
- * A fence is the FENCE datagram's sequence number; the boards answer in order, so "passed" is a monotonic comparison
- * with the newest FENCE event (fpgagpu_net.c).
+ * A fence is the sequence number of a datagram that board B answers once it has done everything before it; the boards
+ * answer in order, so "passed" is a monotonic comparison with the newest answer (fpgagpu_net.c). fg_send_fence() picks
+ * the datagram.
  *
  * READ follows fbproto.Board._read: requests of up to 256 KB, READ_DATA chunks of 1440 bytes placed by offset, and the
  * chunks still missing after a quiet spell asked for again, with the quiet spell scaled to the round trip.
@@ -34,6 +35,7 @@
 #include "fpgagpu.h"
 #include "fpgagpu_drm.h"
 
+#define T_MEM_READ	0x05
 #define T_WRITE_BUFFER	0x20
 #define T_READ_BUFFER	0x21
 #define T_WRITE_IMAGE	0x22
@@ -55,6 +57,7 @@
 #define READ_REQ_MAX	(256u * 1024 / FG_RD_CHUNK * FG_RD_CHUNK)
 #define SEND_TIMEOUT_MS	10000
 #define READ_IDLE_MS	10000
+#define FENCE_READ	32u		/* bytes the read that stands for a FENCE asks for */
 
 enum { WANT_A_BUFFER, WANT_B_BUFFER, WANT_IMAGE, WANT_BUFFER };
 
@@ -202,6 +205,36 @@ static int fg_stream_frame(const u8 *c, u32 bytes)
 	return f;
 }
 
+/* does a checked stream leave work on board A that no FLUSH of its own ends: commands for it after the last FLUSH, or a
+ * stream of them without one */
+static bool fg_stream_a_open(const u8 *c, u32 bytes)
+{
+	bool open = false;
+	u32 p = 0;
+
+	while (p + 4 <= bytes) {
+		switch (c[p]) {
+		case FG_T_FLUSH:
+			open = false;
+			break;
+		case T_WRITE_BUFFER:				/* (board B's buffers: handle bit 15) */
+			if (get_unaligned_le16(c + p + 4) & 0x8000)
+				break;
+			fallthrough;
+		case T_VS_PROGRAM:
+		case T_VS_UNIFORMS:
+		case T_VERTEX_ATTR:
+		case T_VS_STATE:
+		case T_DRAW:
+		case T_FRAME_BEGIN:
+			open = true;
+			break;
+		}
+		p += 4 + ALIGN(get_unaligned_le16(c + p + 2), 4);
+	}
+	return open;
+}
+
 /* a file closed with a frame of its own open on the boards (its process died between the FRAME_BEGIN and the
  * FLUSH): a FLUSH into an image that does not exist ends it. Board A refuses that target and board B drops the
  * frame, so the next process's frame does not land inside it. Called with submit_lock held */
@@ -232,6 +265,8 @@ static int fg_send_stream(struct fpgagpu_device *fdev, const u8 *c, u32 bytes)
 	if (!batch)
 		return -ENOMEM;
 	fdev->fence_behind = true;
+	if (fg_stream_a_open(c, bytes))
+		fdev->a_open = true;
 	while (p < bytes && !r) {
 		u8 type = c[p];
 		u32 blen = get_unaligned_le16(c + p + 2), padded = ALIGN(blen, 4), n = 4 + padded;
@@ -263,15 +298,31 @@ static int fg_send_stream(struct fpgagpu_device *fdev, const u8 *c, u32 bytes)
 	return r;
 }
 
-/* a FENCE of its own: its seq is the fence. Called with submit_lock held */
+/* A fence: the seq of a datagram answered once both boards have done everything sent before it. Called with submit_lock
+ * held.
+ *   A FENCE is held by board A until its own work is done, the frame it is streaming to board B included, and every
+ *   command after it waits behind it. After a frame that would keep the next frame's geometry from running while board B
+ *   renders this one.
+ *   When nothing is left on board A but that stream (a_open is not set: a FLUSH came after the last command for it), a
+ *   small read of board B's memory says the same: board A passes it on at once, and board B, which works in order,
+ *   answers it after the frame. */
 int fg_send_fence(struct fpgagpu_device *fdev, u32 *fence)
 {
-	u8 b[4];
+	u8 b[16];
 	int r;
 
-	put_unaligned_le32(++fdev->fence_id, b);
-	r = fg_net_send_seq(&fdev->net, FG_T_FENCE, b, sizeof(b), fence, SEND_TIMEOUT_MS);
+	if (fdev->a_open) {
+		put_unaligned_le32(++fdev->fence_id, b);
+		r = fg_net_send_seq(&fdev->net, FG_T_FENCE, b, 4, fence, SEND_TIMEOUT_MS);
+	} else {
+		put_unaligned_le32(1, b);			/* board B */
+		put_unaligned_le32(fdev->mem.scanout, b + 4);
+		put_unaligned_le32(FENCE_READ, b + 8);
+		put_unaligned_le32(FG_FENCE_TAG, b + 12);
+		r = fg_net_send_seq(&fdev->net, T_MEM_READ, b, 16, fence, SEND_TIMEOUT_MS);
+	}
 	if (!r) {
+		fdev->a_open = false;
 		fdev->fence_last = *fence;
 		fdev->fence_sent = true;
 		fdev->fence_behind = false;

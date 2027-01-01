@@ -105,7 +105,7 @@ fg_screen(struct pipe_screen *pscreen)
    return (struct fg_screen *)pscreen;
 }
 
-/* a kernel fence: the sequence number of a submission's FENCE */
+/* a kernel fence: the sequence number of the fence after a submission */
 struct pipe_fence_handle {
    struct pipe_reference reference;
    bool submitted;		/* false: nothing was submitted before it, it has passed */

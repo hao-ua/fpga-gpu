@@ -248,6 +248,15 @@ static void fg_on_ack(struct fg_net *n, u32 exp, u32 flags, u32 free_bytes)
 	}
 }
 
+/* board B has answered the fence `seq`; called with the lock held. The boards answer in order: newer means passed */
+static void fg_fence_answered(struct fg_net *n, u32 seq)
+{
+	if (n->fence_valid && (s32)(seq - n->fence_done) <= 0)
+		return;
+	WRITE_ONCE(n->fence_done, seq);
+	WRITE_ONCE(n->fence_valid, true);
+}
+
 /* a READ_DATA chunk of the READ in progress (fpgagpu_submit.c); called with the lock held */
 static void fg_rx_read_data(struct fg_net *n, u32 tag, u32 off, const u8 *d, u32 len)
 {
@@ -412,16 +421,16 @@ static void fg_rx(struct fg_net *n, const u8 *d, int len)
 		ev->a2 = get_unaligned_le32(b + 12);
 		ev->valid = true;
 		n->ev_next++;
-		if (ev->code == FG_EV_FENCE && (!n->fence_valid || (s32)(seq - n->fence_done) > 0)) {
-			WRITE_ONCE(n->fence_done, seq);		/* the boards answer in order: newer means passed */
-			WRITE_ONCE(n->fence_valid, true);
-		}
+		if (ev->code == FG_EV_FENCE)
+			fg_fence_answered(n, seq);
 		if (ev->code == FG_EV_ERROR)
 			dev_warn_ratelimited(n->dev, "board error event: seq %u sub-message %u, error %u, type %02x, detail %08x\n",
 					     seq, ev->idx, ev->a0, ev->a1, ev->a2);
 		break;
 	case FG_R_READ_DATA:
-		if (bl >= 8 && n->rd)
+		if (bl >= 8 && get_unaligned_le32(b) == FG_FENCE_TAG)
+			fg_fence_answered(n, seq + n->seq_base);	/* (the seq is the read's own) */
+		else if (bl >= 8 && n->rd)
 			fg_rx_read_data(n, get_unaligned_le32(b), get_unaligned_le32(b + 4), b + 8, bl - 8);
 		break;
 	default:						/* register replies: not used */

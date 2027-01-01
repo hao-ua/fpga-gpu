@@ -456,7 +456,7 @@ fg_create_vs_state(struct pipe_context *pctx, const struct pipe_shader_state *cs
       fprintf(stderr, "fpgagpu: a vertex shader neither NIR nor TGSI\n");
       return so;
    }
-   fg_nir_lower(so->nir, &so->ev, NULL);
+   fg_nir_lower(so->nir, &so->ev, NULL, 0, NULL);
    so->vmask = fg_varying_mask(so->nir->info.outputs_written);
    key.noops = fg_noops(screen->a_flags);
    if (fg_compile(so->nir, &key, &so->prog, err, sizeof(err)))
@@ -502,7 +502,12 @@ fg_create_fs_state(struct pipe_context *pctx, const struct pipe_shader_state *cs
       fprintf(stderr, "fpgagpu: a fragment shader neither NIR nor TGSI\n");
       return so;
    }
-   fg_nir_lower(so->nir, NULL, &so->copy);
+   so->src = nir_shader_clone(NULL, so->nir);
+   fg_nir_lower(so->nir, NULL, &so->copy, 0, &so->proj);
+   if (!so->proj) {
+      ralloc_free(so->src);
+      so->src = NULL;
+   }
    return so;
 }
 
@@ -528,20 +533,42 @@ fg_delete_fs_state(struct pipe_context *pctx, void *hwcso)
       FREE(v);
    }
    ralloc_free(so->nir);
+   ralloc_free(so->src);
    FREE(so);
 }
 
-/* the fragment program for this vertex stage and these textures */
+/* of the varyings whose fourth component this fragment program divides texture coordinates by, those where it is 1 at
+ * every vertex of a draw with the bound vertex elements: the vertex program writes the constant, or passes on the one an
+ * attribute of fewer components gets */
+static uint64_t
+fg_w_one(const struct fg_context *ctx, const struct fg_fs_state *fs, const struct fg_vs_state *vs)
+{
+   const struct fg_velems_state *ve = ctx->velems;
+   uint64_t one = 0;
+
+   u_foreach_bit64(loc, fs->proj) {
+      unsigned from = vs->ev.w_from[loc], a = from - FG_W_ATTRIB;
+
+      if (from == FG_W_ONE || (from >= FG_W_ATTRIB && a < ve->count && ve->v[a].bytes && ve->v[a].size < 4))
+         one |= BITFIELD64_BIT(loc);
+   }
+   return one;
+}
+
+/* the fragment program for this vertex stage, these vertex elements and these textures */
 static struct fg_fs_variant *
 fg_fs_variant(struct fg_context *ctx, struct fg_fs_state *fs, const struct fg_vs_state *vs)
 {
    struct fg_screen *screen = fg_screen(ctx->base.screen);
    struct fg_compile_key key = { 0 };
    struct fg_fs_variant *v;
+   nir_shader *nir = fs->nir;
+   uint64_t w_one;
    char err[512];
 
    if (!fs->nir)
       return NULL;
+   w_one = fs->proj ? fg_w_one(ctx, fs, vs) : 0;
    key.xops = screen->b_flags >> 28 & 3u;
    key.noops = fg_noops(screen->b_flags);
    key.vs_outputs = vs->vmask;
@@ -591,19 +618,26 @@ fg_fs_variant(struct fg_context *ctx, struct fg_fs_state *fs, const struct fg_vs
       }
    }
    for (v = fs->variants; v; v = v->next)
-      if (!memcmp(&v->key, &key, sizeof(key)))
+      if (v->w_one == w_one && !memcmp(&v->key, &key, sizeof(key)))
          return v->ok ? v : NULL;
    v = CALLOC_STRUCT(fg_fs_variant);
    if (!v)
       return NULL;
    v->key = key;
+   v->w_one = w_one;
    v->off = ~0u;
-   if (fg_compile(fs->nir, &key, &v->prog, err, sizeof(err)))
+   if (w_one) {
+      nir = nir_shader_clone(NULL, fs->src);
+      fg_nir_lower(nir, NULL, NULL, w_one, NULL);
+   }
+   if (fg_compile(nir, &key, &v->prog, err, sizeof(err)))
       fprintf(stderr, "fpgagpu: fragment shader: %s\n", err);
    else {
       v->ok = true;
       fg_report(screen, "fragment shader", &v->prog);
    }
+   if (nir != fs->nir)
+      ralloc_free(nir);
    v->next = fs->variants;
    fs->variants = v;
    return v->ok ? v : NULL;

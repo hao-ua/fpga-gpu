@@ -8,7 +8,7 @@
  * On one chip both sides' objects share one heap. A write into a geometry-side buffer waits for the draws before it, not
  * for the pixel side, which may still be rendering an earlier frame; and a write into an image does not wait for the
  * vertex fetch. So a range may still be read, by commands sent before its DESTROY, when the other side's next object
- * would be written there. The worker returns a range only after a FENCE sent after everything that used it.
+ * would be written there. The worker returns a range only after a fence sent after everything that used it.
  */
 #include <linux/delay.h>
 #include <linux/slab.h>
@@ -31,7 +31,7 @@
 #define SEND_TIMEOUT_MS	10000
 #define BUFFER_MAX	(256u << 20)
 #define BAND_ROWS	8		/* the most rows of a band board B renders (b_rop's NLMAX) */
-#define DONE_WAIT_MS	3000		/* a FENCE not answered by then is sent again (its event may be lost), */
+#define DONE_WAIT_MS	3000		/* a fence not answered by then is sent again (its answer may be lost), */
 #define DONE_TRIES	4		/* this often */
 #define SHOWN_WAIT_MS	34		/* two refreshes at 60 Hz: the display has moved on from an image by then */
 
@@ -82,7 +82,7 @@ static void fg_bo_release(struct fpgagpu_device *fdev, struct fg_bo *bo)
 	kfree(bo);
 }
 
-/* the newest FENCE sent, or one of its own where commands went out after that (or `again`: the newest's event may be
+/* the newest fence sent, or one of its own where commands went out after that (or `again`: the newest's answer may be
  * lost). false: nothing to wait for (none sent yet, a board's restart, the device unplugged) */
 static bool fg_newest_fence(struct fpgagpu_device *fdev, bool again, u32 *fence)
 {
@@ -103,7 +103,7 @@ static bool fg_newest_fence(struct fpgagpu_device *fdev, bool again, u32 *fence)
 }
 
 /* until both sides have done everything sent so far. It takes as long as their work does; only a board that answers no
- * FENCE at all for DONE_TRIES x DONE_WAIT_MS ends it */
+ * fence at all for DONE_TRIES x DONE_WAIT_MS ends it */
 static void fg_wait_done(struct fpgagpu_device *fdev)
 {
 	u32 fence, now, done = READ_ONCE(fdev->net.fence_done);

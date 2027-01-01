@@ -107,7 +107,7 @@ struct drm_fpgagpu_bo_create {
  * BATCH sub-message format), sent in order and in one piece: no other submission's commands come between them, so a
  * submission may hold whole frames (FRAME_BEGIN .. FLUSH). Allowed types: WRITE_BUFFER, WRITE_IMAGE, FILL_IMAGE,
  * COPY_IMAGE, DRAW_STATE, VS_PROGRAM, VS_UNIFORMS, VERTEX_ATTR, VS_STATE, DRAW, FRAME_BEGIN, FLUSH. Every board
- * handle a command names must belong to a BO in `bos`. The kernel appends a FENCE; `fence` is waited on with WAIT.
+ * handle a command names must belong to a BO in `bos`. The kernel appends a fence; `fence` is waited on with WAIT.
  */
 struct drm_fpgagpu_submit {
 	__u64 cmds;		/* in: user pointer to the command stream */

@@ -45,7 +45,9 @@
  *      RGB565 blit (drawn), occlusion queries (1 with a draw, 0 without);
  *  18. the 16 logic ops over a pattern, every channel against the op worked out on the CPU;
  *  19. GL_TEXTURE_LOD_BIAS of a texture and of a unit, and a GLSL bias on top of the texture's;
- *  20. GL_TEXTURE_MIN_LOD / MAX_LOD, the border colour (GL_CLAMP_TO_BORDER nearest and linear, GL_CLAMP linear).
+ *  20. GL_TEXTURE_MIN_LOD / MAX_LOD, the border colour (GL_CLAMP_TO_BORDER nearest and linear, GL_CLAMP linear);
+ *  21. projective texture coordinates through one fixed-function state: arrays of two components (q is 1), of four with
+ *      q running from 1 to 3, of two again, and of two with a texture matrix that makes q 2.
  *   cc -O2 -Wall -I<prefix>/include fg_egl_gl.c -o fg_egl_gl -L<libdir> -Wl,-rpath-link,<libdir> \
  *      -lEGL -lGL -lgbm $(pkg-config --cflags --libs libdrm)
  *   fg_egl_gl [render node, default /dev/dri/renderD129]
@@ -2084,6 +2086,57 @@ int main(int argc, char **argv)
 		glDeleteShader(sv);
 		glDeleteShader(sf);
 		glDeleteTextures(1, &t_b);
+	}
+
+	printf("21. projective texture coordinates: a red | green texture, arrays of 2 and 4 components, a texture matrix:\n");
+	{
+		static const uint8_t rg[8] = { 255, 0, 0, 255, 0, 255, 0, 255 };
+		static const float tc2[8] = { 0, 0, 1, 0, 1, 1, 0, 1 };
+		static const float tc4[16] = { 0, 0, 0, 1,  3, 0, 0, 3,  3, 3, 0, 3,  0, 1, 0, 1 };   /* s / q = 3 x / (1 + 2 x) */
+		static const float q2[16] = { 1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 2 };
+		GLuint t_q = texture(2, 1, GL_RGBA, rg, GL_NEAREST);
+
+		glMatrixMode(GL_PROJECTION);
+		glPushMatrix();
+		glLoadIdentity();
+		glOrtho(0, W, 0, H, -1, 1);
+		glMatrixMode(GL_MODELVIEW);
+		glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, fbo);
+		glViewport(0, 0, W, H);
+		glDisable(GL_DEPTH_TEST);
+		glDisable(GL_BLEND);
+		glClearColor(0, 0, 0, 1);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glColor3f(1, 1, 1);
+		glEnable(GL_TEXTURE_2D);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+		glEnableClientState(GL_VERTEX_ARRAY);
+		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+		for (int k = 0; k < 4; k++) {
+			float v[8] = { 0, 16.0f * k, W, 16.0f * k, W, 16.0f * k + 16, 0, 16.0f * k + 16 };
+
+			glVertexPointer(2, GL_FLOAT, 0, v);
+			glTexCoordPointer(k == 1 ? 4 : 2, GL_FLOAT, 0, k == 1 ? tc4 : tc2);
+			if (k == 3) {
+				glMatrixMode(GL_TEXTURE);
+				glLoadMatrixf(q2);
+			}
+			glDrawArrays(GL_QUADS, 0, 4);
+		}
+		glLoadIdentity();
+		glMatrixMode(GL_MODELVIEW);
+		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+		glDisableClientState(GL_VERTEX_ARRAY);
+		read_back();
+		check(&fails, near(at(20, 8), 255, 0, 0, 0) && near(at(40, 8), 0, 255, 0, 0), "two components: green from the middle", at(20, 8));
+		check(&fails, near(at(12, 24), 255, 0, 0, 0) && near(at(20, 24), 0, 255, 0, 0), "q 1 .. 3: green from a quarter", at(12, 24));
+		check(&fails, near(at(20, 40), 255, 0, 0, 0) && near(at(40, 40), 0, 255, 0, 0), "two components again", at(20, 40));
+		check(&fails, near(at(40, 56), 255, 0, 0, 0) && near(at(60, 56), 255, 0, 0, 0), "a texture matrix with q 2: red all over", at(40, 56));
+		glDisable(GL_TEXTURE_2D);
+		glMatrixMode(GL_PROJECTION);
+		glPopMatrix();
+		glMatrixMode(GL_MODELVIEW);
+		glDeleteTextures(1, &t_q);
 	}
 
 	printf("GL error 0x%04x\n", glGetError());

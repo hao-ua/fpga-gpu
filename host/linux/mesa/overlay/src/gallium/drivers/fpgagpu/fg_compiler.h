@@ -84,7 +84,9 @@ struct fg_vs_eval {
    struct fg_eval *pos;                     /* NULL: not to be had */
    struct fg_eval *var[FG_EVAL_VARYINGS];
    uint8_t var_loc[FG_EVAL_VARYINGS];       /* their VARYING_SLOT_* */
+   uint8_t w_from[64];                      /* by VARYING_SLOT_*, where a varying's fourth component comes from: FG_W_* */
 };
+enum { FG_W_ANY, FG_W_ONE, FG_W_ATTRIB };   /* anything; the constant 1; attribute n's fourth component (FG_W_ATTRIB + n) */
 void fg_vs_eval_free(struct fg_vs_eval *ev);
 struct fg_eval *fg_vs_eval_varying(const struct fg_vs_eval *ev, unsigned location);
 
@@ -98,8 +100,11 @@ struct fg_fs_copy {
 };
 
 /* the passes fg_compile needs first, on the driver's own copy of a shader (once per shader). From the last SSA form:
- * ev, when not NULL, gets a vertex program's evaluators; copy, when not NULL, whether a fragment program is a copy */
-void fg_nir_lower(nir_shader *s, struct fg_vs_eval *ev, struct fg_fs_copy *copy);
+ * ev, when not NULL, gets a vertex program's evaluators; copy, when not NULL, whether a fragment program is a copy.
+ * A fragment program's projective texture reads: w_one has the varyings (VARYING_SLOT_* bits) whose fourth component is
+ * 1 at every vertex, and a read divided by one of those is made a plain one; proj, when not NULL, gets the varyings whose
+ * fourth component divides the others */
+void fg_nir_lower(nir_shader *s, struct fg_vs_eval *ev, struct fg_fs_copy *copy, uint64_t w_one, uint64_t *proj);
 
 /* 0, or -1 with the reason in err */
 int fg_compile(nir_shader *s, const struct fg_compile_key *key, struct fg_program *out, char *err, size_t errsize);

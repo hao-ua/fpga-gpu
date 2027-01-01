@@ -78,6 +78,7 @@ struct fg_event {
 /* one READ in progress (fpgagpu_submit.c): READ_DATA chunks of every request it sent land in buf */
 #define FG_RD_CHUNK		1440		/* READ_DATA chunk size the board uses */
 #define FG_RD_TAGS		64
+#define FG_FENCE_TAG		0		/* the tag of a read that stands for a FENCE; a READ's are never 0 */
 struct fg_read {
 	u8 *buf;
 	u32 total;				/* bytes */
@@ -109,7 +110,7 @@ struct fg_net {
 	u32 ack_exp, credit;
 	struct fg_event events[FG_EVENTS];
 	unsigned int ev_next;
-	u32 fence_done;				/* the newest FENCE datagram's seq that board B answered */
+	u32 fence_done;				/* the newest fence's seq that board B answered */
 	bool fence_valid;
 	struct fg_read *rd;			/* the READ in progress, or NULL */
 
@@ -245,9 +246,10 @@ struct fpgagpu_device {
 						 * it had in board memory */
 	wait_queue_head_t pass_wq;
 	u32 fence_id;				/* the id in the next FENCE body */
-	u32 fence_last;				/* under submit_lock: the newest FENCE sent, */
+	u32 fence_last;				/* under submit_lock: the newest fence sent, */
 	bool fence_sent;			/* whether there is one, */
-	bool fence_behind;			/* and whether commands went out after it */
+	bool fence_behind;			/* whether commands went out after it, */
+	bool a_open;				/* and whether some of them are work for board A with no FLUSH behind it */
 	u32 read_tag;				/* the tag of the last READ request */
 	spinlock_t free_lock;
 	struct list_head bo_free;		/* BOs whose memory goes back once DESTROY is sent */

@@ -56,6 +56,7 @@ struct fg_vs_state {
 
 struct fg_fs_variant {
    struct fg_compile_key key;
+   uint64_t w_one;            /* the varyings (of fg_fs_state.proj) whose fourth component it takes as 1 */
    struct fg_program prog;
    bool ok;
    uint32_t off;
@@ -65,6 +66,8 @@ struct fg_fs_variant {
 
 struct fg_fs_state {
    nir_shader *nir;
+   uint64_t proj;             /* the varyings whose fourth component divides texture coordinates (VARYING_SLOT_* bits) */
+   nir_shader *src;           /* proj not 0: the shader before fg_nir_lower, for the variants without those divisions */
    struct fg_fs_variant *variants;
    struct fg_fs_copy copy;    /* it copies an image (a draw with it may be done as COPY_IMAGE) */
 };

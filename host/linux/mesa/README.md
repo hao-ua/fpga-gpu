@@ -124,6 +124,13 @@ the coordinate stops at the edge and half a texel of border is the most) is mixe
 the edge, by how far the coordinate is past the outer texel's middle: all of it past half a texel when nearest, its
 share of the filter when linear, in texels of the level read (`fg_egl_gl` tests 19 and 20).
 
+Projective texture reads: Mesa's fixed function reads every texture with a projector, the coordinate's fourth component,
+and the TMU has no projection, so the program divides (RCP and MUL). When the shader is created the driver notes the
+varyings that divide (`fg_fs_state.proj`), and for the vertex program where each varying's fourth component comes from
+(`fg_vs_eval.w_from`). A draw whose component is 1 at every vertex (the constant, or an attribute of fewer than four
+components) takes a variant compiled without the division (`fg_egl_gl` test 21: arrays of two and of four components and a
+texture matrix through one state).
+
 Programs: scalar constants share parameter vectors four to one (the fragment core has 64, uniforms included); a full
 program buffer starts again (the pass ends, the boards finish, every program is placed again; `FPGAGPU_PROG_KB` makes
 the buffers small to see it).

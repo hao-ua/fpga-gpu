@@ -90,7 +90,7 @@ datagrams can be compared byte by byte with the Python reference.
 - **One chip** (STATUS flags bit 29): one heap for every object, with the bounds that STATUS words 71 and 72 give.
   - The two sides do not wait for each other. A write into a vertex buffer waits for the draws before it, but not for the
     pixel side, which may still be rendering an earlier frame.
-  - So when an object is closed, the kernel keeps its memory until a FENCE sent after its last use has passed. Memory
+  - So when an object is closed, the kernel keeps its memory until a fence sent after its last use has passed. Memory
     that was on the screen waits two refreshes more.
   - A BO_CREATE that finds no room waits for the memory on its way back, then tries once more.
 - The first 8 MB of the heap that holds the images are the display's scanout image.
@@ -106,8 +106,12 @@ datagrams can be compared byte by byte with the Python reference.
   - On board A: a buffer (vertices, indices, programs).
   - On board B: a buffer or an image (textures, render targets, depth-stencil, programs).
   - The CPU cannot map them; their contents move with WRITE_* / READ_* through the kernel.
-- A fence is the number of a FENCE message. The kernel keeps each BO's newest one, so a process can wait for a fence or
-  for a BO.
+- A fence is the number of a message that board B answers once everything before it is done. The kernel keeps each BO's
+  newest one, so a process can wait for a fence or for a BO. Two messages serve:
+  - **FENCE**, when board A has work that no FLUSH of the stream ends. Board A holds it until its own work is done, and
+    everything sent after it waits behind it.
+  - **A 32-byte MEM_READ of board B**, after a complete frame. Board A passes it on at once, so the next frame's geometry
+    runs while board B still renders this one. Board B works in order and answers it after the frame.
 
 ### 3.5 Userspace interface (`include/uapi/drm/fpgagpu_drm.h`)
 | ioctl | does |
@@ -116,7 +120,7 @@ datagrams can be compared byte by byte with the Python reference.
 | `GET_STATUS` | a fresh STATUS reply from the boards |
 | `BO_CREATE` | a board BO: heap, size, kind (buffer / image) and the image descriptor (format, size, pitch, levels). Or an alias: another descriptor of an image's bytes, from an offset. |
 | `BO_INFO` | a BO's board handle, address and size |
-| `SUBMIT` | a stream of protocol messages that names BOs by GEM handle. The kernel checks every message's type and length, and that each board handle in it belongs to a BO on the submission's list. It sends it in order and returns the number of the FENCE it puts after it. Writes into BOs (WRITE_BUFFER, WRITE_IMAGE) go this way too. |
+| `SUBMIT` | a stream of protocol messages that names BOs by GEM handle. The kernel checks every message's type and length, and that each board handle in it belongs to a BO on the submission's list. It sends it in order and returns the number of the fence it puts after it. Writes into BOs (WRITE_BUFFER, WRITE_IMAGE) go this way too. |
 | `READ` | copy a board BO, or a rectangle of an image, into user memory (READ_BUFFER / READ_IMAGE) |
 | `WAIT` | wait for a fence, or for a BO to be idle, with a timeout |
 | `PASS` | BEGIN / END a render pass. The boards hold one render state (programs, attributes, uniforms, the frame, draw states), and one process holds it at a time. Another process's BEGIN waits, up to its timeout. BEGIN returns `state_lost`: 1 when another process held the boards since, 2 when a board restarted (BO contents gone too). |
@@ -220,6 +224,11 @@ board A would keep waiting for the rest of that frame and take no other work.
   - bit 31: SIN / COS;
   - bit 30: integer division.
 
+- **Projective texture reads:** Mesa's fixed function divides every texture coordinate by its fourth component. Where
+  that component is 1 at every vertex of a draw (the vertex program passes on an attribute of fewer than four
+  components, or writes the constant), the draw uses a variant of the fragment program without the division: two
+  instructions fewer for each texture.
+
 ### 4.2 What it reports
 - **OpenGL ES 2.0** with GLSL ES 1.00.
 - **OpenGL 2.0** (compatibility profile) with GLSL 1.10, the version the hardware supports, as the Windows `opengl32`
@@ -256,7 +265,14 @@ The Mesa README says how to build them.
   They also pass against a model of the board's protocol with the kernel's memory and lock checkers on, where a lost
   FENCE event was tested too. Recovery from a board restart was exercised on the board through the `restarted` parameter.
 - **Desktop:** XFCE through LightDM, 1280×800.
-- **OpenArena:** the `demo088-test1` timedemo runs at 23.9 fps in an 800×600 window of that desktop.
+- **OpenArena:** the `demo088-test1` timedemo in an 800×600 window of that desktop:
+
+  | texture filter (`r_textureMode`) | Linux | Windows libraries |
+  |---|---|---|
+  | `GL_LINEAR_MIPMAP_LINEAR`, the default of the Linux build tested | 34.4 fps | not measured |
+  | `GL_LINEAR_MIPMAP_NEAREST`, the default of the Windows game | 37.9 fps | 39.2 fps |
+
+  Builds of the game differ in that default, so set it before comparing two systems.
 - **Conformance:** dEQP has not been run on this design.
 
 **Two-board design:**

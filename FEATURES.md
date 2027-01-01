@@ -238,9 +238,7 @@ Need for Speed: Hot Pursuit 2 (Direct3D 8), Half-Life (OpenGL), Heroes Chronicle
 
 - **Timing margin:** `k7_b11_190` misses setup by 0.064 ns on 41 endpoints, at 96.1 % of its slices; `k7_b10_175` meets
   timing with +0.028 ns, at 95.2 %.
-- **Linux driver slower than Windows:** the OpenArena timedemo runs at 23.9 fps in an 800×600 window under X, against
-  39.2 at 800×600 with the Windows libraries. dEQP has not been run on this design under Linux
-  ([LINUX.md](LINUX.md#6-status)).
+- **Linux conformance:** dEQP has not been run on this design under Linux ([LINUX.md](LINUX.md#6-status)).
 - **Far depth in OpenGL / OpenGL ES:** reversed depth is done only in Direct3D. In OpenGL and OpenGL ES, far geometry
   keeps about 1 % depth resolution at Quake scale.
   - There, window depth sits just under 1.0, where FP24 resolves about 2⁻¹⁷.

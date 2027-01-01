@@ -162,7 +162,8 @@ All five are user-mode drop-in DLLs on one core library (`host/win/core`).
   textures.
 - **Edge behaviour:** points are kept to the viewport (the hardware clips them by near and far only), and
   `eglSwapBuffers` on a pbuffer changes nothing.
-- **Conformance:** dEQP-GLES2 has not been run on this design.
+- **Conformance:** dEQP-GLES2 has not been run with this library on this design. With the Linux driver it has
+  ([LINUX.md](LINUX.md#6-status)).
 
 ### `d3d9.dll` — Direct3D 9, shader model 2.0 with the 2_x extras (x86, x64)
 - **Shaders:**
@@ -238,7 +239,6 @@ Need for Speed: Hot Pursuit 2 (Direct3D 8), Half-Life (OpenGL), Heroes Chronicle
 
 - **Timing margin:** `k7_b11_190` misses setup by 0.064 ns on 41 endpoints, at 96.1 % of its slices; `k7_b10_175` meets
   timing with +0.028 ns, at 95.2 %.
-- **Linux conformance:** dEQP has not been run on this design under Linux ([LINUX.md](LINUX.md#6-status)).
 - **Far depth in OpenGL / OpenGL ES:** reversed depth is done only in Direct3D. In OpenGL and OpenGL ES, far geometry
   keeps about 1 % depth resolution at Quake scale.
   - There, window depth sits just under 1.0, where FP24 resolves about 2⁻¹⁷.
@@ -256,3 +256,6 @@ Need for Speed: Hot Pursuit 2 (Direct3D 8), Half-Life (OpenGL), Heroes Chronicle
     desktop and compares the raw 5- and 6-bit values with 8-bit ones.
   - **dEQP-GLES2:** `texture_functions.invalid.texture2dlod_in_fragment` and `texturecubelod_in_fragment` expect a
     compile error. The fragment core reads a given level, so these programs compile.
+- **Accepted conformance failures** of the Linux driver: 8 dEQP-GLES2 cases, `texture.mipmap.2d.projected` (6) and
+  `texture.mipmap.cube.projected` (2). The TMU takes one level of detail per 2×2 quad, so a pixel or two at a level
+  boundary are a level off.

@@ -9,8 +9,8 @@ The GPU under Linux:
 It drives both designs, and finds out which one answers:
 - the **two-board** design, on which it was developed: on boards A 166 / B 162 dEQP-GLES2 passes 17 275 of its 17 775
   cases, with 8 failures (section 6);
-- the **one-chip** Kintex-7 design, on which the test programs, an X desktop and OpenArena run. dEQP has not been run on
-  it (section 6).
+- the **one-chip** Kintex-7 design, on which the test programs, an X desktop and OpenArena run, and dEQP-GLES2 gives the
+  same result in every case (section 6).
 
 "Board A" and "board B" below are the two sides of the GPU. On one chip, board A is its geometry side and board B its
 pixel side.
@@ -273,7 +273,9 @@ The Mesa README says how to build them.
   | `GL_LINEAR_MIPMAP_NEAREST`, the default of the Windows game | 37.9 fps | 39.2 fps |
 
   Builds of the game differ in that default, so set it before comparing two systems.
-- **Conformance:** dEQP has not been run on this design.
+- **Conformance:** dEQP-GLES2, run as on the two-board design below (the same 17 775 cases and x11_egl target): 17 275
+  pass, 492 are not supported, 8 fail, no crash. Every case has the same result as there, so the 8 are the projected
+  mipmap cases.
 
 **Two-board design:**
 

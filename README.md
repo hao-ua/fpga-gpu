@@ -29,17 +29,19 @@ The two timedemo results were taken under different conditions on the PC, so the
 How the one-chip design is measured, and all its results: [PERF_TESTS.md](PERF_TESTS.md). How to build and run each
 design: the rest of this file.
 
-**dEQP-GLES2** (Khronos VK-GL-CTS 3.2.14.1: the info, capability, functional and accuracy groups, 17 775 cases, on
-boards A 165 / A 166 with B 162; not run on the one-chip design):
+**dEQP-GLES2** (Khronos VK-GL-CTS 3.2.14.1: the info, capability, functional and accuracy groups, 17 775 cases):
 
-| driver | pass | fail | not supported | crash |
-|---|---|---|---|---|
-| Windows `libGLESv2` / `libEGL` | 17 194 (4 of them with a quality or compatibility warning) | 2 | 579 | 0 |
-| Linux Mesa Gallium driver | 17 275 | 8 | 492 | 0 |
+| driver | design | pass | fail | not supported | crash |
+|---|---|---|---|---|---|
+| Windows `libGLESv2` / `libEGL` | two boards (A 165 / A 166 with B 162) | 17 194 (4 of them with a quality or compatibility warning) | 2 | 579 | 0 |
+| Linux Mesa Gallium driver | two boards (A 166 / B 162) | 17 275 | 8 | 492 | 0 |
+| Linux Mesa Gallium driver | one chip (`k7_b11_190`) | 17 275 | 8 | 492 | 0 |
+
+The Windows library has not been run through it on the one-chip design. The two Linux runs agree in every case.
 
 The Windows 2 expect `texture2DLod` and `textureCubeLod` in a fragment shader to be refused. The fragment core reads a
-given level, and the compiler does not refuse what the hardware does. The Linux 8 are the projected-mipmap cases: board
-B's texture unit takes one level of detail per 2×2 quad, so a pixel or two at a level boundary are a level off; they are
+given level, and the compiler does not refuse what the hardware does. The Linux 8 are the projected-mipmap cases: the
+texture unit takes one level of detail per 2×2 quad, so a pixel or two at a level boundary are a level off; they are
 left as they are. "Not supported" is what ES 2.0 lets an
 implementation leave out: texture reads in vertex shaders, half-float textures, multisampling, separate 16-bit depth
 and 8-bit stencil buffers, and (Windows) the loop and indexing forms beyond GLSL ES Appendix A's minimum. These are

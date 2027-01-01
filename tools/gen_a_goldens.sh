@@ -44,6 +44,7 @@ python3 tools/a_setup_ref.py 28 --ndraw 4 --types --mode strip --u8 --nv 40 --ni
 python3 tools/a_setup_ref.py 29 --ndraw 5 --mode points --nv 20 --nidx 24 --wid 128 --hgt 64 --fsmask 27
 # the x / y guard band (vertices far outside the view: --far), the clipper's vectors with the guard planes,
 # lines against the guard planes, points of odd sizes near the top of a tall target (the 18-bit centre)
+python3 tools/a_setup_ref.py --acceptcheck      # the clipper's trivial accept never takes a triangle clip() changes
 python3 tools/a_setup_ref.py --clipvec
 python3 tools/a_setup_ref.py 30 --far --nv 40 --nidx 90 --wid 128 --hgt 64
 python3 tools/a_setup_ref.py 31 --far --mode strip --nv 60 --nidx 120 --wid 96 --hgt 48 --fsmask ff

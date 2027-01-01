@@ -1,6 +1,6 @@
 // board_b_top — PA200T-Starlite board B (pixels, HDMI):
 // DDR3 + scanout in five video modes, test images, board link role B + command processor.
-//   200 MHz oscillator -> gpu_clk_mig (DDR3 MIG, clk_sys = ui_clk 100 MHz, clk_idelay = BUFG'd 200 MHz,
+//   200 MHz oscillator -> gpu_clk_mig (DDR3 MIG, clk_sys = ui_clk = OC_MHZ, clk_idelay = BUFG'd 200 MHz,
 //   which also feeds the video MMCM)
 //   board_b_core: mem_arb, disp_b (video MMCM + scanout + TMDS), img_table, xfer_lin, b_bringup.
 // The Ethernet PHY of board B is held in reset.
@@ -9,7 +9,17 @@
 `default_nettype none
 module board_b_top #(
     parameter [31:0] BUILD_ID = 32'd0,
-    parameter int    OC_MHZ   = 100          // clk_sys = MIG ui_clk in MHz (DDR rate 8 x this); 100 = the generated MIG IP
+    parameter int    OC_MHZ   = 100,         // clk_sys = MIG ui_clk in MHz (DDR rate 8 x this); 100 = the generated MIG IP
+    // the fragment core's attached parts (board_b_core B3D_NL .. B3D_INT_DIV): lanes per warp, quarter-rate units per
+    // kind (-1 = one per four lanes, 0 = none), the integer divider
+    parameter int    FS_NL    = 16,
+    parameter int    FS_NSFU  = -1,
+    parameter int    FS_NSC   = -1,
+    parameter int    FS_NCVT  = -1,
+    parameter int    FS_NINT  = -1,
+    parameter int    FS_INT_DIV = 1,
+    // the texture unit's back halves (board_b_core B3D_TMU_NB): 1, or 2 = one per texture-result writer of the core
+    parameter int    TMU_NB   = 1
 )(
     input  wire        sys_clk_p, sys_clk_n,
     input  wire        rst_btn_n,
@@ -48,7 +58,8 @@ module board_b_top #(
 
     assign phy_rstn = 1'b0;
 
-    board_b_core #(.BUILD_ID(BUILD_ID), .CLK_HZ(OC_MHZ * 1_000_000)) u_core (      // no boot screen: BRINGUP is off by default
+    board_b_core #(.BUILD_ID(BUILD_ID), .CLK_HZ(OC_MHZ * 1_000_000), .B3D_NL(FS_NL), .B3D_NSFU(FS_NSFU), .B3D_NSC(FS_NSC),
+                   .B3D_NCVT(FS_NCVT), .B3D_NINT(FS_NINT), .B3D_INT_DIV(FS_INT_DIV != 0), .B3D_TMU_NB(TMU_NB)) u_core (   // no boot screen: BRINGUP is off by default
         .clk_sys(clk_sys), .rst_sys(rst_sys), .calib_done(calib_done), .clk200(clk_idelay), .key1_n(key1_n),
         .dbg_cmd_valid(1'b0), .dbg_cmd(64'h0),
         .app_en(app_en), .app_cmd(app_cmd), .app_addr(app_addr), .app_wdf_data(app_wdf_data), .app_wdf_mask(app_wdf_mask),

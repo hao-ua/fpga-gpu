@@ -51,13 +51,56 @@ module tb_tmu24;
 `ifdef TB_TC_NOPF
     defparam dut.TC_PF = 1'b0;
 `endif
+    // TB_TC_NOMIX: the cache's plain set index; TB_TC_DM16: 16 demand fetches noted for merging; TB_TC_RUN4 /
+    // TB_TC_RUN8: with two back halves, one goes first at the cache for that many lookups in a row at most;
+    // TB_TC_ROW: ... the one whose lookup stays in its DDR bank's open row; TB_TC_NOROW: the asker of the last
+    // lookup; TB_TC_RUN1: the two alternate; TB_TC_B2B: the cache's DDR read commands back to back
+`ifdef TB_TC_RUN1
+    defparam dut.TC_RUN = 1;
+    defparam dut.TC_ROW = 1'b0;
+`endif
+`ifdef TB_TC_B2B
+    defparam dut.TC_B2B = 1'b1;
+`endif
+`ifdef TB_TC_NOMIX
+    defparam dut.TC_MIX = 1'b0;
+`endif
+`ifdef TB_TC_DM16
+    defparam dut.TC_DMN = 16;
+`endif
+`ifdef TB_TC_RUN4
+    defparam dut.TC_RUN = 4;
+`endif
+`ifdef TB_TC_RUN8
+    defparam dut.TC_RUN = 8;
+`endif
+`ifdef TB_TC_ROW
+    defparam dut.TC_ROW = 1'b1;
+`endif
+`ifdef TB_TC_NOROW
+    defparam dut.TC_ROW = 1'b0;
+`endif
     // +MASK: every request with a random sample mask: the sampled pixels must equal the model's, the
     // others must be zero, and results stay >= 4 cycles apart; without it all ones
     bit mk_on; initial mk_on = $test$plusargs("MASK");
     reg [3:0] req_mask = 4'hF; reg [3:0] mkq [$];
     function automatic [3:0] new_mask(); new_mask = mk_on ? 4'($urandom_range(0, 15)) : 4'hF; endfunction
-    tmu24 #(.EXP_W(EXP_W), .MAN_W(MAN_W), .F2_DUAL(TB_F2D), .VOL3D(TB_V3)) dut(.clk, .rst, .cache_inval(inval),
-        .req_valid, .req_ready, .req_sampler(req_s), .req_mode(req_m), .req_uv, .req_zw, .req_mask,
+    // -Defines TB_TMU2: two back halves (tmu24 NB 2). The requests' writer classes: +CLS random, +CLSALT alternating,
+    // neither = all class 0. Results must come in request order whatever the classes, those of one class >= 4 cycles
+    // apart, never two in one cycle.
+`ifdef TB_TMU2
+    localparam int TB_NB = 2;
+`else
+    localparam int TB_NB = 1;
+`endif
+    int cls_mode; initial cls_mode = $test$plusargs("CLSALT") ? 2 : $test$plusargs("CLS") ? 1 : 0;
+    reg req_cls = 1'b0; reg clq [$]; bit cls_prev = 1'b1;
+    function automatic bit new_cls();
+        new_cls = (cls_mode == 2) ? ~cls_prev : (cls_mode == 1) ? 1'($urandom_range(0, 1)) : 1'b0;
+        cls_prev = new_cls;
+    endfunction
+    tmu24 #(.EXP_W(EXP_W), .MAN_W(MAN_W), .F2_DUAL(TB_F2D), .VOL3D(TB_V3), .NB(TB_NB)) dut(.clk, .rst, .cache_inval(inval),
+        .req_valid, .req_ready, .req_sampler(req_s), .req_mode(req_m), .req_uv, .req_zw, .req_mask, .req_cls,
         .desc_idx, .desc_base(ds[28:0]), .desc_w(ds[44:33]), .desc_h(ds[56:45]), .desc_fmt(ds[58:57]),
         .desc_levels(ds[62:59]), .desc_filt(ds[66:63]), .desc_wrap_s(ds[68:67]), .desc_wrap_t(ds[70:69]),
         .desc_cube(ds[71]), .desc_incomplete(ds[72]), .desc_vol(ds[83]), .desc_depth(ds[80:73]), .desc_wrap_r(ds[82:81]),
@@ -81,16 +124,19 @@ module tb_tmu24;
 
     // ---- results: in order against the model ----
     integer nout = 0, err = 0, ntot = 0; longint tp_t0 = 0, tp_t1 = 0, tp_tc = 0;
-    longint res_last = -100, n_skip = 0, res_gap_min = 1000;
+    longint res_last [0:1] = '{-100, -100}, n_skip = 0, res_gap_min = 1000, res_gap_any = 1000;
     always @(posedge clk) if (res_valid) begin : chk
-        int e; reg [3:0] mk; reg [16*W-1:0] ex; reg bad;
+        int e; reg [3:0] mk; reg [16*W-1:0] ex; reg bad; bit cl;
         e = eidx[nout];
         mk = mkq.pop_front(); if (mk == 4'd0) mk = 4'd1;       // an empty mask samples pixel 0
-        ex = (e >= 0) ? expm[e] : res;                         // eidx -1: a synthetic request (throughput only, its sampled pixels not compared)
+        cl = clq.pop_front();                                  // the request's writer class: >= 4 cycles between its results
+        // eidx -1: a synthetic request (throughput only, its sampled pixels not compared); -2: an incomplete texture, (0, 0, 0, 1)
+        ex = (e >= 0) ? expm[e] : (e == -2) ? {4{1'b0, EXP_W'((1 << (EXP_W - 1)) - 1), MAN_W'(0), (3*W)'(0)}} : res;
         for (int p = 0; p < 4; p++) if (!mk[p]) begin ex[p*4*W +: 4*W] = '0; n_skip++; end
-        if (now - res_last < 4) begin err++; $display("  quad %0d: result %0d cycles after the previous one", nout, now - res_last); end
-        if (now - res_last < res_gap_min) res_gap_min = now - res_last;
-        res_last = now;
+        if (now - res_last[cl] < 4) begin err++; $display("  quad %0d: result %0d cycles after the previous one of its class", nout, now - res_last[cl]); end
+        if (now - res_last[cl] < res_gap_min) res_gap_min = now - res_last[cl];
+        if (now - res_last[~cl] < res_gap_any) res_gap_any = now - res_last[~cl];
+        res_last[cl] = now;
         if (res !== ex) begin
             err++;
             if (err <= 6) begin
@@ -111,14 +157,14 @@ module tb_tmu24;
     integer dq = -1, dbg_q = 0, nq_cv = 0;
     initial void'($value$plusargs("DBGQ_%d", dq));
     always @(posedge clk) begin
-        if (dut.cv0_v) begin
-            if (nq_cv == dq) $display("  dbg quad %0d px%0d P = %0d %0d %0d %0d", nq_cv, dut.cv0_p, dut.cv0_P[0], dut.cv0_P[1], dut.cv0_P[2], dut.cv0_P[3]);
-            if (dut.cv0_lastpix) nq_cv++;
+        if (dut.BH[0].u_bh.U_FILT.cv0_v) begin
+            if (nq_cv == dq) $display("  dbg quad %0d px%0d P = %0d %0d %0d %0d", nq_cv, dut.BH[0].u_bh.U_FILT.cv0_p, dut.BH[0].u_bh.U_FILT.cv0_P[0], dut.BH[0].u_bh.U_FILT.cv0_P[1], dut.BH[0].u_bh.U_FILT.cv0_P[2], dut.BH[0].u_bh.U_FILT.cv0_P[3]);
+            if (dut.BH[0].u_bh.U_FILT.cv0_lastpix) nq_cv++;
         end
-        if (dut.fl1_v && nq_cv == dq)
-            $display("  dbg job px%0d w %0d %0d %0d %0d | %0d %0d %0d %0d c %h %h %h %h | %h %h %h %h", dut.fl1_p,
-                     dut.fl1_w[0], dut.fl1_w[1], dut.fl1_w[2], dut.fl1_w[3], dut.fl1_w[4], dut.fl1_w[5], dut.fl1_w[6], dut.fl1_w[7],
-                     dut.fl1_c[0], dut.fl1_c[1], dut.fl1_c[2], dut.fl1_c[3], dut.fl1_c[4], dut.fl1_c[5], dut.fl1_c[6], dut.fl1_c[7]);
+        if (dut.BH[0].u_bh.U_BURST.fl1_v && nq_cv == dq)
+            $display("  dbg job px%0d w %0d %0d %0d %0d c %h %h %h %h", dut.BH[0].u_bh.U_BURST.fl1_p,
+                     dut.BH[0].u_bh.U_BURST.fl1_w[0], dut.BH[0].u_bh.U_BURST.fl1_w[1], dut.BH[0].u_bh.U_BURST.fl1_w[2], dut.BH[0].u_bh.U_BURST.fl1_w[3],
+                     dut.BH[0].u_bh.U_BURST.fl1_c[0], dut.BH[0].u_bh.U_BURST.fl1_c[1], dut.BH[0].u_bh.U_BURST.fl1_c[2], dut.BH[0].u_bh.U_BURST.fl1_c[3]);
     end
 `endif
     // a positive real -> FP24 bits (sign 0; the bench's synthetic coordinates)
@@ -138,7 +184,7 @@ module tb_tmu24;
             req_uv[p*2*W+W +: W] <= f24((3.0 * (2 * qy + p[1]) + 0.5) / 64.0);
             req_zw[p*2*W +: W] <= '0; req_zw[p*2*W+W +: W] <= '0;
         end
-        begin reg [3:0] m; m = new_mask(); req_mask <= m; mkq.push_back(m); end
+        begin reg [3:0] m; bit c; m = new_mask(); req_mask <= m; mkq.push_back(m); c = new_cls(); req_cls <= c; clq.push_back(c); end
         req_valid <= 1'b1;
         do @(posedge clk); while (!req_ready);
         req_valid <= 1'b0;
@@ -151,7 +197,7 @@ module tb_tmu24;
             req_uv[p*2*W +: W] <= c[(p*4+0)*W +: W]; req_uv[p*2*W+W +: W] <= c[(p*4+1)*W +: W];
             req_zw[p*2*W +: W] <= c[(p*4+2)*W +: W]; req_zw[p*2*W+W +: W] <= c[(p*4+3)*W +: W];
         end
-        begin reg [3:0] m; m = new_mask(); req_mask <= m; mkq.push_back(m); end
+        begin reg [3:0] m; bit c; m = new_mask(); req_mask <= m; mkq.push_back(m); c = new_cls(); req_cls <= c; clq.push_back(c); end
         req_valid <= 1'b1;
         do @(posedge clk); while (!req_ready);
         req_valid <= 1'b0;
@@ -159,15 +205,17 @@ module tb_tmu24;
 
     int tp_first = 0;                                      // the throughput block's first request (reused by the latency probe)
     longint n_jobs = 0;                                    // tap jobs entering T0 (one per pixel)
-    always @(posedge clk) if (dut.t_en && dut.f4_v) n_jobs++;
+    always @(posedge clk) for (int k = 0; k < TB_NB; k++) if (dut.t_take[k]) n_jobs++;
     // +TRIDBG: a compact state trace while tri_dbg is set (printed only when the state changes)
     reg tri_dbg = 0; string tri_prev = "";
     always @(posedge clk) if (tri_dbg && $test$plusargs("TRIDBG")) begin : tdb
         string s;
         s = $sformatf("rq%0d f1%b lt%b wf%0d f3%b%b f4%b t0%b t4%b ta%0d hv%b need%b alloc%b push%b lq%0d jf%0d rdy%b fl0%b cv0%b res%b ap%0d ref0..3=%0d,%0d,%0d,%0d",
-                      dut.rq_t - dut.rq_h, dut.f1_v, dut.lt_busy, dut.wf_t - dut.wf_h, dut.f3a_v, dut.f3f_v, dut.f4_v, dut.t0_v, dut.t4_v, dut.ta_n,
-                      dut.hv, dut.a_need, dut.a_alloc, dut.a_push, dut.lq_n, dut.jf_t - dut.jf_h, dut.fl_rdy, dut.fl0_v, dut.cv0_v, res_valid, dut.bt_ap,
-                      dut.bt_ref[0], dut.bt_ref[1], dut.bt_ref[2], dut.bt_ref[3]);
+                      dut.U_FRONT.rq_t - dut.U_FRONT.rq_h, dut.U_FRONT.f1_v, dut.U_FRONT.lt_busy, dut.U_FRONT.wf_t - dut.U_FRONT.wf_h,
+                      dut.U_LOD.f3a_v, dut.U_LOD.f3f_v, dut.BH[0].u_bh.U_JOBS.f4_v,dut.BH[0].u_bh.U_TAPS.t0_v, dut.BH[0].u_bh.U_TAPS.t4_v, dut.BH[0].u_bh.U_BURST.ta_n,
+                      dut.BH[0].u_bh.U_BURST.hv, dut.BH[0].u_bh.U_BURST.a_need, dut.BH[0].u_bh.U_BURST.a_alloc, dut.BH[0].u_bh.U_BURST.a_push, dut.BH[0].u_bh.U_BURST.lq_n,
+                      dut.BH[0].u_bh.U_BURST.jf_t - dut.BH[0].u_bh.U_BURST.jf_h, dut.BH[0].u_bh.U_BURST.fl_rdy, dut.BH[0].u_bh.U_BURST.fl0_v, dut.BH[0].u_bh.U_FILT.cv0_v, res_valid, dut.BH[0].u_bh.U_BURST.bt_ap,
+                      dut.BH[0].u_bh.U_BURST.bt_ref[0], dut.BH[0].u_bh.U_BURST.bt_ref[1], dut.BH[0].u_bh.U_BURST.bt_ref[2], dut.BH[0].u_bh.U_BURST.bt_ref[3]);
         if (s != tri_prev) begin $display("  t%0d %s", now, s); tri_prev = s; end
     end
     initial begin
@@ -255,8 +303,8 @@ module tb_tmu24;
         repeat (10) @(posedge clk);
         begin : trib                                       // ('tri' is a net-type keyword)
             localparam int NTRI = 64;
-            int ts; longint t0, t1, tf, j0, d0, d1; real cw, cc;
-            ts = reqm[tp_first][6+16*W-1 -: 4];
+            int ts; longint t0, t1, tf, j0, d0, d1; real cw, cc; reg [83:0] dtri0;
+            ts = reqm[tp_first][6+16*W-1 -: 4]; dtri0 = desc[16 + ts];
             desc[16 + ts] = {1'b0, 2'd0, 8'd1, 1'b0, 1'b0, 2'd0, 2'd0, 4'b1101, 4'd7, 2'd0, 12'd64, 12'd64, 4'd0, desc[16 + ts][28:0]};
             for (int k = 0; k < 2*NTRI; k++) eidx[ntot + k] = -1;
             ntot = ntot + 2*NTRI;
@@ -277,10 +325,38 @@ module tb_tmu24;
             // reference rates: 7.17 with one job per pixel (4 jobs per quad, the burst buffer's one allocation per cycle is the
             // limit on this 3-texel stride), 10.97 with a two-job filter (8 jobs); a result above 9 means the two-job path
             if (cw > 9.0) $display("  NOTE: the trilinear rate is above 9 cycles per quad (C1 measured 7.17; the two-job filter 10.97)");
+            // ---- incomplete samplers of zero size, as an unused entry of the sampler table reads: (0, 0, 0, 1) without a DDR
+            //      read, and the complete texture described again behind them is sampled as before ----
+            begin : zsz
+                localparam int NZ = 6;
+                reg [83:0] dk, dz [0:NZ-1]; longint r0;
+                dk = desc[16 + ts];
+                dz[0] = 84'd0;                                       dz[0][72] = 1'b1;     // nothing but the flag
+                dz[1] = dk; dz[1][33 +: 12] = '0; dz[1][45 +: 12] = '0; dz[1][72] = 1'b1;  // 0 x 0 of an otherwise good sampler
+                dz[2] = dk; dz[2][33 +: 12] = '0;                    dz[2][72] = 1'b1;     // 0 x 64
+                dz[3] = dk; dz[3][45 +: 12] = '0;                    dz[3][72] = 1'b1;     // 64 x 0
+                dz[4] = dz[1]; dz[4][71] = 1'b1; dz[4][57 +: 2] = 2'd3;                    // a cube map, RGB565
+                dz[5] = dz[2]; dz[5][59 +: 4] = 4'd0; dz[5][57 +: 2] = 2'd2;               // no levels, RGBA5551
+                r0 = n_ddr;
+                for (int z = 0; z < NZ; z++) begin
+                    desc[16 + ts] = dz[z];
+                    for (int k = 0; k < 4; k++) eidx[ntot + k] = -2;
+                    ntot = ntot + 4;
+                    for (int k = 0; k < 4; k++) send_tri(ts, k % 8, k / 8);
+                    while (nout < ntot && now < 7000000) @(posedge clk);
+                    repeat (4) @(posedge clk);
+                end
+                $display("  samplers of zero size, flagged incomplete: %0d descriptors x 4 quads, %0d DDR reads (expect 0)", NZ, n_ddr - r0);
+                if (n_ddr != r0) begin err++; $display("  an incomplete sampler read the DDR"); end
+                desc[16 + ts] = dtri0; eidx[ntot] = tp_first; ntot = ntot + 1;             // the throughput block's own texture again
+                send(tp_first); while (nout < ntot && now < 7000000) @(posedge clk);
+            end
         end
         repeat (10) @(posedge clk);
         $display("TMU24 %s: %0d quads, errors = %0d; sample masks %s: %0d pixels not sampled (checked zero), tap jobs %0d, closest results %0d cycles apart",
                  TAG, nout, err, mk_on ? "random" : "all ones", n_skip, n_jobs, res_gap_min);
+        $display("  back halves %0d, writer classes %s; closest results of different classes %0d cycles apart", TB_NB,
+                 cls_mode == 2 ? "alternating" : cls_mode == 1 ? "random" : "all 0", res_gap_any);
         if (err == 0 && nout == ntot) $display("TB_PASS tb_tmu24"); else $display("TB_FAIL tb_tmu24 (%0d of %0d quads)", nout, ntot);
         $finish;
     end

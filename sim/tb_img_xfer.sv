@@ -10,12 +10,12 @@
 //   READ  pixels first .. first + count - 1 of the rectangle, packed transfer bytes, compared with the o_* words
 //         (random o_ready back-pressure).
 // Directed: all 65536 RGB565 values -> RGBA8 (COPY) and -> RGBA8888 (READ); 256 grey levels RGBA8 -> RGB565;
-// same-format copies bit-exact; a 4096-pixel row (row buffer limit), stretch 4096 -> 1000 and 37 -> 4096.
+// same-format copies bit-exact; a 2048-pixel row (the widest image), stretch 2048 -> 1000 and 37 -> 2048.
 // COPY's swizzle (destination channel c <- source channel sel[2c +: 2] on the RGBA8 values), alpha = 255 (RGBA8
 // destinations) and the wrapped tile (destination (i, j) <- tile ((px + i) mod sw, (py + j) mod sh)) are in the model;
 // random burst-path copies (one format, 1:1, no key / horizontal mirror / swizzle / tile: whole bursts) at every 2-byte
 // alignment of source and destination, overlapping inside one surface in every direction, and the widest rows. The count
-// of burst-path commands is reported (dut.bm at the start).
+// of burst-path commands is reported (the command part's bm_go at the start).
 `default_nettype none
 module tb_img_xfer;
     reg clk = 0, rst = 1;
@@ -129,7 +129,7 @@ module tb_img_xfer;
         bit alpha1, swz, wrap; bit [7:0] sel; int px, py;
     } cmd_t;
     int unsigned n_cmd = 0, n_bm = 0; longint n_px = 0;
-    always @(posedge clk) if (cmd_valid && cmd_ready && dut.bm_go) n_bm++;
+    always @(posedge clk) if (cmd_valid && cmd_ready && dut.u_cmd.bm_go) n_bm++;
     bit [7:0] rd_got[$];
     always @(posedge clk) if (o_valid && o_ready) begin
         rd_got.push_back(o_data[7:0]); rd_got.push_back(o_data[15:8]); rd_got.push_back(o_data[23:16]); rd_got.push_back(o_data[31:24]);
@@ -303,15 +303,17 @@ module tb_img_xfer;
         c.df = 0; c.d0 = 64'h0340_0000; run(c);
         $display("ok: 256 levels RGBA8 -> RGB565 and RGBA8 -> RGBA8");
         // ---- directed: the widest row, stretch extremes ----
-        c = blank(); c.sf = 1; c.df = 1; c.sp = 8192; c.dp = 8192; c.sw = 4096; c.sh = 3; c.dw = 4096; c.dh = 3;
+        c = blank(); c.sf = 1; c.df = 1; c.sp = 4096; c.dp = 4096; c.sw = 2048; c.sh = 3; c.dw = 2048; c.dh = 3;
         c.s0 = 64'h0400_0000; c.d0 = 64'h0410_0000; run(c);
         c.dw = 1000; c.dh = 7; run(c);
-        c.sw = 37; c.sh = 5; c.dw = 4096; c.dh = 11; c.mx = 1; run(c);
-        c = blank(); c.op = 2; c.sf = 0; c.sp = 16384; c.sw = 4096; c.sh = 2; c.s0 = 64'h0420_0000; c.tf = 10; c.first = 100; c.npix = 8000;
+        c.sw = 37; c.sh = 5; c.dw = 2048; c.dh = 11; c.mx = 1; run(c);
+        c = blank(); c.op = 2; c.sf = 0; c.sp = 8192; c.sw = 2048; c.sh = 2; c.s0 = 64'h0420_0000; c.tf = 10; c.first = 100; c.npix = 3900;
         run(c);
-        $display("ok: 4096-pixel rows, stretch 4096 -> 1000 and 37 -> 4096 (mirrored), READ across rows");
-        // ---- random ----
-        for (int n = 0; n < 500; n++) begin
+        c = blank(); c.sf = 0; c.df = 0; c.sp = 8192; c.dp = 8192; c.sw = 2048; c.sh = 3; c.dw = 2048; c.dh = 3;      // one row too wide for the burst path
+        c.s0 = 64'h0420_0000 + 28; c.d0 = 64'h0430_0000 + 4; run(c);
+        $display("ok: 2048-pixel rows, stretch 2048 -> 1000 and 37 -> 2048 (mirrored), READ across rows");
+        // ---- random (+PART_2 leaves it out, +PART_1 leaves the burst-path and the swizzle copies out) ----
+        for (int n = 0; n < ($test$plusargs("PART_2") ? 0 : 500); n++) begin
             int W, H, sb, db, kind;
             c = blank();
             kind = urand(10);
@@ -377,15 +379,15 @@ module tb_img_xfer;
             rdy_pct = 100;
             if (n % 100 == 99) $display("ok: %0d random commands", n + 1);
         end
-        // ---- directed: the widest burst-path rows (RGBA8 4088 pixels at the worst alignment, RGB565 4096), alpha = 255 ----
-        c = blank(); c.sf = 0; c.df = 0; c.sp = 16384 + 64; c.dp = 16384 + 96; c.sw = 4088; c.sh = 3; c.dw = 4088; c.dh = 3;
+        // ---- directed: the widest burst-path rows (RGBA8 2040 pixels at the worst alignment, RGB565 2048), alpha = 255 ----
+        c = blank(); c.sf = 0; c.df = 0; c.sp = 8192 + 64; c.dp = 8192 + 96; c.sw = 2040; c.sh = 3; c.dw = 2040; c.dh = 3;
         c.s0 = 64'h0500_0000 + 28; c.d0 = 64'h0510_0000 + 4; run(c);
         c.alpha1 = 1; c.s0 = 64'h0520_0000 + 4; c.d0 = 64'h0530_0000 + 28; run(c);
-        c = blank(); c.sf = 1; c.df = 1; c.sp = 8192 + 34; c.dp = 8192 + 62; c.sw = 4096; c.sh = 3; c.dw = 4096; c.dh = 3;
+        c = blank(); c.sf = 1; c.df = 1; c.sp = 4096 + 34; c.dp = 4096 + 62; c.sw = 2048; c.sh = 3; c.dw = 2048; c.dh = 3;
         c.s0 = 64'h0540_0000 + 30; c.d0 = 64'h0550_0000 + 2; run(c);
-        $display("ok: widest burst-path rows (RGBA8 4088, RGB565 4096, worst alignments, alpha = 255)");
+        $display("ok: widest burst-path rows (RGBA8 2040, RGB565 2048, worst alignments, alpha = 255)");
         // ---- random burst-path copies: every 2-byte alignment, overlaps in one surface, mirror y, alpha = 255 ----
-        for (int n = 0; n < 400; n++) begin
+        for (int n = 0; n < ($test$plusargs("PART_1") ? 0 : 400); n++) begin
             int W, H, sb, al;
             c = blank();
             c.sf = urand(2); c.df = c.sf; sb = bpp(c.sf); al = (c.sf == 0) ? 4 : 2;
@@ -407,7 +409,7 @@ module tb_img_xfer;
             if (n % 100 == 99) $display("ok: %0d random burst-path copies", n + 1);
         end
         // ---- random swizzle / alpha = 255 / wrapped tiles (the pixel path), with stretch, mirrors and keys ----
-        for (int n = 0; n < 300; n++) begin
+        for (int n = 0; n < ($test$plusargs("PART_1") ? 0 : 300); n++) begin
             int W, H, sb, db;
             c = blank();
             c.sf = urand(2); c.df = urand(2); sb = bpp(c.sf); db = bpp(c.df);
@@ -441,7 +443,7 @@ module tb_img_xfer;
                      tb_, 80000.0 / tb_, tp_, 80000.0 / tp_);
         end
         $display("INFO_TB %0d of the copies on the burst path", n_bm);
-        if (n_bm < 400) report($sformatf("only %0d burst-path copies", n_bm));
+        if (n_bm < 400 && !$test$plusargs("PART_1")) report($sformatf("only %0d burst-path copies", n_bm));
         if (c_ops != n_cmd) report($sformatf("c_ops %0d, expected %0d", c_ops, n_cmd));
         if (c_pixels != n_px) report($sformatf("c_pixels %0d, expected %0d", c_pixels, n_px));
         if (mig_err != 0) report($sformatf("MIG model errors %0d", mig_err));

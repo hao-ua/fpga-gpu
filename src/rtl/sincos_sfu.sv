@@ -1,4 +1,4 @@
-// sincos_sfu — SIN / COS at the format's own precision (FP24: <= 0.54 ULP measured, tools/float_ref.py), II = 1,
+// sincos_sfu — SIN / COS at the format's own precision (FP24: <= 0.54 ULP, tools/float_ref.py), II = 1,
 // latency 12 (10 with FAST). Bit-exact to float_ref.sfu_sin:
 //   turns = |x| / 2pi in fixed point (sig * round(2^CFRAC / 2pi)), PF = 2+KSIN+IFB fraction bits kept (mod 1):
 //   top 2 = quadrant, next KSIN = table index, low IFB = interpolation fraction. cos = phase + 1/4 turn. Odd

@@ -43,7 +43,7 @@ FMT = fr.FP24
 NREG, NPARAM, NVARY, NWARP_LANES = 32, 64, 16, 16
 IF_DEPTH, LOOP_DEPTH = 8, 4
 
-OPS = dict(sr.OPS); OPS['MOVI'] = 2            # op 2 was reserved for an immediate move in the 32-bit ISA; now used
+OPS = dict(sr.OPS); OPS['MOVI'] = 2            # op 2: the immediate move
 OPS['LDPX'] = 57                               # vertex core only: LDP indexed per lane by a register
 # Fragment core only, board B builds that have them (shader_core_fs2 XSFU / XCLAMP). Each is ONE micro-op per component and, bit for bit, the sequence it replaces:
 OPS['SQRT'] = 58                               # rd = x * RSQRT(x), and x itself where x is zero     = RSQRT t, x; MUL u, x, t; SEL rd, x, u, x

@@ -44,10 +44,11 @@ from fb_image import MODE_SIZE
 TESTS = os.path.join(HERE, '..', '..', 'tests')
 GEN = os.path.join(HERE, '..', '..', 'tools', 'gen')
 
-# ---- resources: A's host heap (384 MB..) and B's (256 MB..; fb_video's images are at 0x2800_0000)
+# ---- resources: A's host heap (384 MB..) and B's (256 MB..; fb_video's images are at 0x2800_0000). Every address
+# is also inside the one-chip design's one heap (384 MB .. 1008 MB), and no two overlap there.
 H_VBO, H_IBO, H_VSPROG = 0x0021, 0x0022, 0x0023                 # board A buffers
 A_VBO, A_IBO, A_VSPROG = 0x1A00_0000, 0x1A40_0000, 0x1A50_0000  # byte addresses in A's heap (VBO up to 4 MB)
-H_FSPROG, B_FSPROG = 0x8021, 0x1000_0000                        # board B buffer (bit 15), byte address in B's heap
+H_FSPROG, B_FSPROG = 0x8021, 0x1B00_0000                        # board B buffer (bit 15), byte address in B's heap
 H_IMG = (0xC030, 0xC031)                                        # the two render targets / scanout images
 B_IMG = (0x3000_0000, 0x3040_0000)                              # 4 MB each: up to 1280 x 800 x 4
 DRAW_ID = 1

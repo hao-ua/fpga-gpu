@@ -53,7 +53,14 @@ module clip_near #(
     output reg  pass,                            // with tri_valid: the input triangle passes untouched — tri_out is NOT written,
                                                  // the caller keeps its own copy (the 54-cycle output copy is the
                                                  // largest single cost per triangle, and the common case needs none)
-    output reg  done                             // one cycle: no triangle (left)
+    output reg  done,                            // one cycle: no triangle (left)
+    output wire look_in,                         // combinational, from verts_in: a triangle certainly inside all seven planes —
+                                                 // a start would answer pass at once, so the caller may leave the clipper out
+    // profile taps (registered, a cycle late): the clipper is working on a primitive that is not trivially accepted (the
+    // prescan, the planes, the lerps, the output copies — not idle and not holding a result for the caller); a primitive
+    // entered that path (one cycle per primitive)
+    output reg  prof_work,
+    output reg  prof_full
 );
     localparam int W     = 1+EXP_W+MAN_W;
     localparam int WC    = 1+EXP_W+CM_W;         // a number of the clip format
@@ -86,19 +93,25 @@ module clip_near #(
     reg [4:0] pin [0:NP-1], pout [0:NP-1]; reg [3:0] n_in, n_out, xs;
     reg ln;                                      // a line is being clipped
     reg [WC-1:0] dv [0:NP-1];                    // the plane distance of every polygon vertex
-    (* ram_style="distributed" *) reg [WC-1:0] xmem [0:XS*NATTR-1];
+    (* ram_style="distributed" *) reg [WC-1:0] xmem [0:511];
+    // the place of slot s's attribute k: 32 words a slot, attributes 32 .. 35 in the 64 words past slot 13 (no adder in
+    // front of the RAM)
+    function automatic [8:0] xad(input [3:0] s, input [5:0] k);
+        xad = k[5] ? {3'b111, s, k[1:0]} : {s, k[4:0]};
+    endfunction
+    if (NATTR > 36 || XS > 14) $error("clip_near: the intersections' RAM holds 14 slots of 36 attributes");
     function automatic aen(input [5:0] ak);     // attribute enabled: x y z w always, a varying when its vec4 is masked in
         aen = (ak < 6'd4) ? 1'b1 : vmask[(ak - 6'd4) >> 2];
     endfunction
     // the input vertices, captured at start (the caller reuses its vertex registers for the triangles it gets back), as
-    // WORDS: a word-indexed array reads as a 108 : 1 mux per bit; the part-select of one flat vector with a computed
-    // offset synthesises to ~2000 LUTs per port
-    reg  [W-1:0] vw [0:3*NATTR-1];
+    // WORDS, an array per vertex: each reads as a NATTR : 1 mux per bit on the attribute alone, the vertex selects behind
+    // them; the part-select of one flat vector with a computed offset synthesises to ~2000 LUTs per port
+    reg  [W-1:0] vw0 [0:NATTR-1], vw1 [0:NATTR-1], vw2 [0:NATTR-1];
     // two fetch ports: attribute ak of reference ra, attribute akb of reference rb (registered one cycle before use)
     reg  [4:0] ra, rb; reg [5:0] ak, akb;
-    wire [6:0] oa_i = 7'(ra[1:0]*NATTR) + 7'(ak), ob_i = 7'(rb[1:0]*NATTR) + 7'(akb);
-    wire [W-1:0] oa = vw[oa_i], ob = vw[ob_i];
-    wire [WC-1:0] xa = aen(ak) ? xmem[ra[3:0]*NATTR + ak] : '0,   xb = aen(akb) ? xmem[rb[3:0]*NATTR + akb] : '0;   // a masked varying of an intersection reads 0 (never written)
+    wire [W-1:0] oa0 = vw0[ak],  oa1 = vw1[ak],  oa2 = vw2[ak],  oa = ra[1] ? oa2 : ra[0] ? oa1 : oa0;
+    wire [W-1:0] ob0 = vw0[akb], ob1 = vw1[akb], ob2 = vw2[akb], ob = rb[1] ? ob2 : rb[0] ? ob1 : ob0;
+    wire [WC-1:0] xa = aen(ak) ? xmem[xad(ra[3:0], ak)] : '0,   xb = aen(akb) ? xmem[xad(rb[3:0], akb)] : '0;   // a masked varying of an intersection reads 0 (never written)
     wire [WC-1:0] atta = ra[4] ? xa : cw(oa), attb = rb[4] ? xb : cw(ob);   // (an input vertex: extended)
     // the output triangle as words too (even / odd attribute of the pair written per cycle): a 54-way write decode each
     // instead of the flat vector's computed-offset write (~3800 LUTs)
@@ -108,11 +121,12 @@ module clip_near #(
         assign tri_out[(2*gp)*W +: W] = twe[gp];
         assign tri_out[(2*gp+1)*W +: W] = two[gp];
     end endgenerate
-    // the output pair goes through a register — the two fetched words and a one-hot of the pair they go to — before the
-    // write (timing at 120 MHz: the port's address arithmetic -> the vertex / intersection RAM read -> the 54-way write
-    // decode is too long for one cycle), and is rounded to the shader format on its way from that register into the
-    // triangle; the last pair lands with tri_valid (O_VALID is one cycle)
-    reg  ow_v; reg [3*NPAIR-1:0] ow_oh; reg [WC-1:0] ow_a, ow_b;
+    // the output pair goes through two registers before the write (timing: the port's address arithmetic -> the vertex /
+    // intersection RAM read -> the rounding -> the 54-way write is too long for one cycle): the two fetched words with
+    // the pair they go to (ow_*), then the words rounded to the shader format with a one-hot of the pair (or_*); the last
+    // pair lands with tri_valid (O_LAND and O_VALID are one cycle each)
+    reg  ow_v; reg [6:0] ow_i; reg [WC-1:0] ow_a, ow_b;
+    reg [3*NPAIR-1:0] or_oh; reg [W-1:0] or_a, or_b;          // (or_oh: zero in a cycle without a pair)
     wire [W-1:0] gxlo = gb[0*W +: W], gxhi = gb[1*W +: W], gylo = gb[2*W +: W], gyhi = gb[3*W +: W];
 
     // ---- shared float units: the adder and the multiplier of the clip format, the reciprocal of the shader format
@@ -129,13 +143,13 @@ module clip_near #(
       U_RC(.clk,.rst,.in_valid(rc_in),.op(3'd0),.x(rc_x),.out_valid(rc_v),.result(rc_r));
 
     typedef enum logic [5:0] {S_IDLE,
-        X_ISS, X_COL, X_JUDGE,                            // the prescan: all seven planes' distances of the input triangle
+        X_PREP, X_ISS, X_COL, X_JUDGE,                    // the cheap look's verdict; the prescan: the distances of the input triangle to the planes that need it
         D_START, D_ISS, D_COL, D_JUDGE,                   // the distances of the polygon's vertices (pipelined), the verdict
         E_EDGE,                                           // the edge walk
         T_DEN, T_DENW, T_RCPW, T_N1W, T_N2W, T_N3W, T_MULW,   // t of a crossing edge
         L_START, L_RUN, L_DRAIN,                          // the pipelined lerp of the enabled attributes
         P_NEXT, P_SKIP,                                   // the plane is done (walked / untouched)
-        O_START, O_PAIR, O_VALID, O_HOLD,                 // the output triangles
+        O_START, O_PAIR, O_LAND, O_VALID, O_HOLD,         // the output triangles
         S_DONE} st_t; st_t cs;
     reg [2:0] plane; reg [3:0] vi, ei, ok, ci;           // vertex / edge / output triangle / collected index
     reg [1:0] ov; reg [4:0] pr;                           // output vertex 0..2, attribute pair
@@ -164,43 +178,95 @@ module clip_near #(
     endfunction
     reg [WC-1:0] xyq [0:15]; reg xyq_hi [0:15]; reg [3:0] xy_wp, xy_rp;   // the x / y operands of the guard planes, in issue order (the mul's latency); hi: a g_hi plane
     reg       any_out, all_out;
-    // the prescan (the input triangle against all seven planes in one pipelined batch, 21 issues): per plane the three
+    // the prescan (the input triangle against the planes in one pipelined batch, three issues a plane): per plane the three
     // distances and whether any / every vertex is outside; while the polygon is still the input triangle (orig) a plane
     // without an outside vertex is skipped at once and the first clipping plane uses the prescanned distances. (A line's
     // vertex 2 is its vertex 0: any / every over the three is any / every over the two ends.)
-    reg [WC-1:0] xdv [0:6][0:2]; reg [6:0] x_any, x_all; reg orig; reg [4:0] x_i, x_c;
-    wire [2:0] xi_pl = x_i / 3, xc_pl = x_c / 3; wire [1:0] xi_v = 2'(x_i % 3), xc_v = 2'(x_c % 3);   // issue / collect: plane, vertex
-    wire [W-1:0] xg = (xi_pl == 3'd3) ? gxhi : (xi_pl == 3'd4) ? gxlo : (xi_pl == 3'd5) ? gyhi : gylo;
+    // THE CHEAP LOOK comes first (below, with the trivial accept): a plane every vertex is certainly inside is not
+    // scanned (x_need clear: its verdict is "untouched", as the scan would find), and a triangle with every vertex
+    // certainly outside one of planes 0..2 is dropped without a scan (x_rej: the scan would find that plane's x_all).
+    // The scan issues the planes of x_need in order, three vertices each.
+    reg [6:0] x_any, x_all, x_need; reg orig, x_rej;
+    reg [2:0] xi_pl, xc_pl; reg [1:0] xi_v, xc_v;        // issue / collect: plane (7: none left), vertex
+    // the prescanned distances: per vertex a small RAM over the planes, written as the results land; read, the three
+    // vertices of one plane at once, when the first clipping plane is taken: plane 0 at the verdict (X_JUDGE), the plane
+    // after the current one while planes are skipped (P_SKIP)
+    wire [2:0] xd_ra = (cs == X_JUDGE) ? 3'd0 : plane + 3'd1;
+    wire [WC-1:0] xd [0:2];
+    genvar gx;
+    generate for (gx = 0; gx < 3; gx = gx + 1) begin : XD
+        (* ram_style="distributed" *) reg [WC-1:0] m [0:7];
+        always @(posedge clk) if ((cs == X_ISS || cs == X_COL) && as_v && xc_v == 2'(gx)) m[xc_pl] <= as_r;
+        assign xd[gx] = m[xd_ra];
+    end endgenerate
+    function automatic [2:0] nxt_pl(input [2:0] p, input [6:0] need);   // the next plane to scan after p (7 when none is left)
+        nxt_pl = 3'd7;
+        for (int k = 6; k > 0; k--) if (3'(k) > p && need[k]) nxt_pl = 3'(k);
+    endfunction
+    function automatic [5:0] akb_of(input [2:0] p);       // the second fetch port's attribute for plane p: w, z, x or y
+        akb_of = (p == 3'd1 || p == 3'd2) ? 6'd2 : (p == 3'd3 || p == 3'd4) ? 6'd0 : (p >= 3'd5) ? 6'd1 : 6'd3;
+    endfunction
     wire [3:0] nxt = (ei == n_in - 4'd1) ? 4'd0 : ei + 4'd1;
     wire ia = ~dv[ei][WC-1], ib = ~dv[nxt][WC-1];
     wire gplane = plane[2] | (plane == 3'd3);            // planes 3..6: a product first
-    wire [W-1:0] gconst = (plane == 3'd3) ? gxhi : (plane == 3'd4) ? gxlo : (plane == 3'd5) ? gyhi : gylo;
     wire [5:0] akb_of_plane = (plane == 3'd1 || plane == 3'd2) ? 6'd2 : (plane == 3'd3 || plane == 3'd4) ? 6'd0 : 6'd1;
     function automatic [4:0] tri_ref(input [1:0] v, input [3:0] k);   // the fan's triangle k: vertices 0, k, k + 1 (a line: 0, 1, 0)
         tri_ref = (v == 2'd0) ? pin[0] : (v == 2'd1) ? pin[k] : ln ? pin[0] : pin[k + 4'd1];
     endfunction
     // TRIVIAL ACCEPT: a triangle certainly inside all seven planes passes at once, without the 21-issue prescan
-    // (about a third of a small triangle's setup). From the exponents alone, per vertex: w >= 2^-7 (plane 0); |z| < w
-    // (planes 1, 2: e(z) < e(w), so |z| < 2^(e(z)-B+1) <= 2^(e(w)-B) <= w); |x| < 2^kx w (planes 3, 4) with
-    // 2^kx <= min(gxhi, -gxlo), i.e. kx = min(e(gxhi), e(gxlo)) - B for gxhi > 0 > gxlo: e(x) < e(w) + kx; y likewise. Every
-    // inequality is strict, so the prescan would find no vertex outside either: the result is the same, only sooner.
+    // (as long as the rest of a small triangle's setup). Per vertex: w >= 2^-7 (plane 0) from its sign and exponent;
+    // |z| <= w (planes 1, 2) from the two magnitudes compared as integers — exact, because the depth of a perspective
+    // view is a little below w with w's exponent for every vertex beyond a few near distances: z + w and w - z are then
+    // positive or exactly zero, and the adder's zero is +0; |x| < 2^kx w (planes 3, 4) from the exponents with
+    // 2^kx <= min(gxhi, -gxlo), i.e. kx = min(e(gxhi), e(gxlo)) - B for gxhi > 0 > gxlo: e(x) < e(w) + kx; y likewise.
+    // The prescan would find no vertex outside either: the result is the same, only sooner. An infinite or NaN z is left
+    // to the prescan.
+    //   The same tests, kept apart per plane, are the cheap look at a triangle that is not accepted at once. A vertex
+    // with w >= 2^-7 is CERTAINLY INSIDE plane 0; plane 1 as well when its z is zero, positive, or (not z0) negative
+    // with |z| <= w; plane 2 when its z is zero, negative, or positive with |z| <= w; planes 3, 4 by the x rule and
+    // planes 5, 6 by the y rule above. A vertex is CERTAINLY OUTSIDE plane 0 when w is finite and negative or of an
+    // exponent below 2^-7's; outside plane 1 with z0 when z is finite, negative and not zero, without z0 when z and w
+    // are finite and either w is negative (not zero) with z negative or zero — the sum of two negatives — or z is
+    // negative, at least 2^-7 in magnitude and larger than a w that is not negative (the difference is far above the
+    // smallest number, so its sign is z's); outside plane 2 when w >= 2^-7 and z is finite, positive and |z| > w. Each
+    // is the sign the plane's distance would have (model: quick_planes(), checked against the distances by
+    // check_quick_accept()).
     function automatic [EXP_W-1:0] ex(input [W-1:0] v); ex = v[MAN_W +: EXP_W]; endfunction
-    wire [EXP_W:0] kxe = (ex(gxhi) < ex(gxlo)) ? {1'b0, ex(gxhi)} : {1'b0, ex(gxlo)};   // min exponent (+ B: compared with + B below)
+    wire [EXP_W:0] kxe = (ex(gxhi) < ex(gxlo)) ? {1'b0, ex(gxhi)} : {1'b0, ex(gxlo)};   // min exponent (+ B)
     wire [EXP_W:0] kye = (ex(gyhi) < ex(gylo)) ? {1'b0, ex(gyhi)} : {1'b0, ex(gylo)};
-    wire gx_ok = !gxhi[W-1] && ex(gxhi) != 0 && gxlo[W-1] && ex(gxlo) != 0;
-    wire gy_ok = !gyhi[W-1] && ex(gyhi) != 0 && gylo[W-1] && ex(gylo) != 0;
-    wire [2:0] v_in;
+    // the rules' constants kx and ky and whether they hold at all are REGISTERS: gb is a level, set a cycle before the look
+    // at the latest
+    reg gx_ok, gy_ok; reg signed [EXP_W+1:0] kx, ky;
+    always @(posedge clk) begin
+        gx_ok <= !gxhi[W-1] && ex(gxhi) != 0 && gxlo[W-1] && ex(gxlo) != 0;
+        gy_ok <= !gyhi[W-1] && ex(gyhi) != 0 && gylo[W-1] && ex(gylo) != 0;
+        kx <= $signed({1'b0, kxe}) - $signed((EXP_W+2)'(BIAS)); ky <= $signed({1'b0, kye}) - $signed((EXP_W+2)'(BIAS));
+    end
+    wire [2:0] v_c0, v_c1, v_c2, v_cx, v_cy, v_o0, v_o1, v_o2;     // per vertex: certainly inside plane 0 / 1 / 2 / 3, 4 / 5, 6; certainly outside 0 / 1 / 2
     genvar gv;
     generate for (gv = 0; gv < 3; gv = gv + 1) begin : TA
         wire [W-1:0] vx = verts_in[(gv*NATTR + 0)*W +: W], vy = verts_in[(gv*NATTR + 1)*W +: W],
                      vz = verts_in[(gv*NATTR + 2)*W +: W], vw4 = verts_in[(gv*NATTR + 3)*W +: W];
-        wire [EXP_W+1:0] ew = {2'b00, ex(vw4)};
-        assign v_in[gv] = !vw4[W-1] && ex(vw4) >= EXP_W'(BIAS - 7) &&
-                          (ex(vz) == 0 || (ex(vz) < ex(vw4) && !(z0 && vz[W-1]))) &&   // z0: a negative z is outside plane 1 (z + 0 keeps its sign; a zero adds to +0)
-                          (ex(vx) == 0 || ({2'b00, ex(vx)} + (EXP_W+2)'(BIAS) < ew + {1'b0, kxe})) &&
-                          (ex(vy) == 0 || ({2'b00, ex(vy)} + (EXP_W+2)'(BIAS) < ew + {1'b0, kye}));
+        wire signed [EXP_W+1:0] ewx = $signed({2'b00, ex(vw4)}) + kx, ewy = $signed({2'b00, ex(vw4)}) + ky;   // e(w) + kx, ky
+        wire wok = !vw4[W-1] && ex(vw4) >= EXP_W'(BIAS - 7);          // w >= 2^-7
+        wire zz  = ex(vz) == 0, zfin = ex(vz) != EXP_W'(INF_E), zs = vz[W-1];
+        wire wz  = ex(vw4) == 0, wfin = ex(vw4) != EXP_W'(INF_E), ws = vw4[W-1];
+        wire zle = vz[W-2:0] <= vw4[W-2:0];                          // |z| <= |w|, the magnitudes as integers
+        assign v_c0[gv] = wok;
+        assign v_c1[gv] = wok && (zz || (zfin && (!zs || (!z0 && zle))));   // z0: a negative z is outside plane 1 (z + 0 keeps its sign; a zero adds to +0)
+        assign v_c2[gv] = wok && (zz || (zfin && (zs || zle)));
+        assign v_cx[gv] = wok && (ex(vx) == 0 || $signed({2'b00, ex(vx)}) < ewx);
+        assign v_cy[gv] = wok && (ex(vy) == 0 || $signed({2'b00, ex(vy)}) < ewy);
+        assign v_o0[gv] = wfin && (ws || ex(vw4) < EXP_W'(BIAS - 7));
+        assign v_o1[gv] = zfin && (z0 ? (zs && !zz)
+                                      : (wfin && ((ws && !wz && (zs || zz)) ||
+                                                  (zs && !zz && ex(vz) >= EXP_W'(BIAS - 7) && (!ws || wz) && !zle))));
+        assign v_o2[gv] = wok && !zz && zfin && !zs && !zle;
     end endgenerate
-    wire t_accept = gx_ok && gy_ok && (&v_in);
+    wire t_accept = gx_ok && gy_ok && (&v_c0) && (&v_c1) && (&v_c2) && (&v_cx) && (&v_cy);
+    assign look_in = t_accept;
+    wire [6:0] q_need = {{2{!(gy_ok && (&v_cy))}}, {2{!(gx_ok && (&v_cx))}}, !(&v_c2), !(&v_c1), !(&v_c0)};
+    wire       q_rej  = (&v_o0) || (&v_o1) || (&v_o2);
 
     always @(posedge clk) begin
         if (rst) begin cs<=S_IDLE; busy<=0; tri_valid<=0; done<=0; as_in<=0; mu_in<=0; rc_in<=0; pass<=0; end
@@ -209,9 +275,7 @@ module clip_near #(
             // the distance phase's collection (results may land while later vertices are still being issued) and, for the
             // guard planes, the subtraction as each product lands
             if ((cs == D_ISS || cs == D_COL) && mu_v) begin
-                as_in<=1'b1; as_op<=1'b1; xy_rp<=xy_rp+4'd1;
-                if (plane[0]) begin as_a<=mu_r; as_b<=xyq[xy_rp]; end       // planes 3, 5: g_hi w - x / y
-                else          begin as_a<=xyq[xy_rp]; as_b<=mu_r; end       // planes 4, 6: x / y - g_lo w
+                as_in<=1'b1; as_op<=1'b1; xy_rp<=xy_rp+4'd1;                // planes 3, 5: g_hi w - x / y; 4, 6: x / y - g_lo w
             end
             if ((cs == D_ISS || cs == D_COL) && as_v) begin
                 dv[ci]<=as_r; any_out<=any_out | as_r[WC-1]; all_out<=all_out & as_r[WC-1]; ci<=ci+4'd1;
@@ -220,16 +284,16 @@ module clip_near #(
             //      -> its addition is issued at once (ahead of the walk, whose ports hold their attribute meanwhile)
             if ((cs == L_RUN || cs == L_DRAIN) && as_v) begin
                 kq_rp<=kq_rp+4'd1;
-                if (!kq[kq_rp]) begin mu_in<=1'b1; mu_a<=treg; mu_b<=as_r; end                      // t (out - in)
-                else begin xmem[xs*NATTR + outq[outq_rp]]<=as_r; outq_rp<=outq_rp+4'd1; l_n_fin<=l_n_fin+6'd1; end   // in + t (out - in)
+                if (!kq[kq_rp]) mu_in<=1'b1;                                                        // t (out - in)
+                else begin xmem[xad(xs, outq[outq_rp])]<=as_r; outq_rp<=outq_rp+4'd1; l_n_fin<=l_n_fin+6'd1; end   // in + t (out - in)
             end
             if (cs == L_RUN || cs == L_DRAIN) begin
                 if (mu_v) begin
-                    as_in<=1'b1; as_op<=1'b0; as_a<=inq[inq_rp]; as_b<=mu_r; inq_rp<=inq_rp+4'd1;
+                    as_in<=1'b1; as_op<=1'b0; inq_rp<=inq_rp+4'd1;
                     outq[outq_wp]<=inq_ak[inq_rp]; outq_wp<=outq_wp+4'd1; kq[kq_wp]<=1'b1; kq_wp<=kq_wp+4'd1;
                 end else if (cs == L_RUN && l_iss) begin : LW                                        // the walk: out - in of l_ak
                     reg [5:0] na; na = nxt_ak(l_ak);
-                    as_in<=1'b1; as_op<=1'b1; as_a<=attb; as_b<=atta;
+                    as_in<=1'b1; as_op<=1'b1;
                     inq[inq_wp]<=atta; inq_ak[inq_wp]<=l_ak; inq_wp<=inq_wp+4'd1; kq[kq_wp]<=1'b0; kq_wp<=kq_wp+4'd1;
                     l_n_iss<=l_n_iss+6'd1;
                     if (na >= 6'(NATTR)) l_iss<=1'b0;
@@ -239,43 +303,49 @@ module clip_near #(
             // the prescan's products (planes 3..6, in issue order: the x / y operand waits in xyq) and its collection
             if ((cs == X_ISS || cs == X_COL) && mu_v) begin
                 as_in<=1'b1; as_op<=1'b1; xy_rp<=xy_rp+4'd1;
-                if (xyq_hi[xy_rp]) begin as_a<=mu_r; as_b<=xyq[xy_rp]; end  // planes 3, 5: g_hi w - x / y
-                else               begin as_a<=xyq[xy_rp]; as_b<=mu_r; end  // planes 4, 6: x / y - g_lo w
             end
             if ((cs == X_ISS || cs == X_COL) && as_v) begin
-                xdv[xc_pl][xc_v]<=as_r; x_any[xc_pl]<=x_any[xc_pl] | as_r[WC-1]; x_all[xc_pl]<=x_all[xc_pl] & as_r[WC-1]; x_c<=x_c+5'd1;
+                x_any[xc_pl]<=x_any[xc_pl] | as_r[WC-1]; x_all[xc_pl]<=x_all[xc_pl] & as_r[WC-1];
+                if (xc_v == 2'd2) begin xc_v<=2'd0; xc_pl<=nxt_pl(xc_pl, x_need); end
+                else xc_v<=xc_v+2'd1;
             end
             case (cs)
                 S_IDLE: if (start) begin
-                    for (int i = 0; i < 3*NATTR; i++) vw[i]<=verts_in[i*W +: W];
+                    for (int i = 0; i < NATTR; i++) begin vw0[i]<=verts_in[i*W +: W]; vw1[i]<=verts_in[(NATTR + i)*W +: W]; vw2[i]<=verts_in[(2*NATTR + i)*W +: W]; end
                     busy<=1; pin[0]<=5'd0; pin[1]<=5'd1; pin[2]<=5'd2; n_in<=line ? 4'd2 : 4'd3; ln<=line; n_out<=4'd0; xs<=4'd0; plane<=3'd0; orig<=1'b1;
-                    x_i<=5'd0; x_c<=5'd0; x_any<=7'd0; x_all<=7'h7F; xy_wp<=4'd0; xy_rp<=4'd0;
-                    ra<=5'd0; rb<=5'd0; ak<=6'd3; akb<=6'd3;                                 // (vertex 0 of plane 0: w, w)
+                    x_need<=q_need; x_rej<=q_rej; x_any<=7'd0; x_all<=q_need; xy_wp<=4'd0; xy_rp<=4'd0;   // (a plane not scanned: no vertex outside)
                     if (t_accept) begin ok<=4'd1; pass<=1'b1; cs<=O_VALID; end              // trivially inside: as X_JUDGE's pass
+                    else cs<=X_PREP;
+                end
+                // ---- the cheap look's verdict: dropped at once, or the prescan of the planes that need it (the ports set
+                //      for vertex 0 of the first one)
+                X_PREP: begin : XP
+                    reg [2:0] p0; p0 = x_need[0] ? 3'd0 : nxt_pl(3'd0, x_need);
+                    xi_pl<=p0; xi_v<=2'd0; xc_pl<=p0; xc_v<=2'd0;
+                    ra<=5'd0; rb<=5'd0; ak<=6'd3; akb<=akb_of(p0);
+                    if (x_rej) cs<=S_DONE;                                // every vertex outside one of planes 0..2: nothing
+                    else if (x_need == 7'd0) begin ok<=4'd1; pass<=1'b1; cs<=O_VALID; end
                     else cs<=X_ISS;
                 end
-                // ---- the prescan: issue (plane, vertex) = x_i one per cycle, the ports set a cycle ahead for x_i + 1
+                // ---- the prescan: issue (plane, vertex) = (xi_pl, xi_v) one per cycle, the ports set a cycle ahead for the next
                 X_ISS: begin : XI
-                    reg [4:0] n1; reg [2:0] npl; reg [1:0] nv;
-                    n1 = x_i + 5'd1; npl = n1 / 3; nv = 2'(n1 % 3);
+                    reg [2:0] npl; npl = nxt_pl(xi_pl, x_need);
                     case (xi_pl)
-                        3'd0:    begin as_in<=1'b1; as_a<=atta; as_b<=cw(WEPS); as_op<=1'b1; end  // w - eps
-                        3'd1:    begin as_in<=1'b1; as_a<=attb; as_b<=z0 ? '0 : atta; as_op<=1'b0; end   // z + w (z0: z + 0)
-                        3'd2:    begin as_in<=1'b1; as_a<=atta; as_b<=attb; as_op<=1'b1; end      // w - z
-                        default: begin mu_in<=1'b1; mu_a<=cw(xg); mu_b<=atta; xyq[xy_wp]<=attb; xyq_hi[xy_wp]<=xi_pl[0]; xy_wp<=xy_wp+4'd1; end
+                        3'd0:    begin as_in<=1'b1; as_op<=1'b1; end      // w - eps
+                        3'd1:    begin as_in<=1'b1; as_op<=1'b0; end      // z + w (z0: z + 0)
+                        3'd2:    begin as_in<=1'b1; as_op<=1'b1; end      // w - z
+                        default: begin mu_in<=1'b1; xyq[xy_wp]<=attb; xyq_hi[xy_wp]<=xi_pl[0]; xy_wp<=xy_wp+4'd1; end
                     endcase
-                    if (x_i == 5'd20) cs<=X_COL;
-                    else begin
-                        x_i<=n1; ra<=5'(nv); rb<=5'(nv); ak<=6'd3;
-                        akb<=(npl == 3'd1 || npl == 3'd2) ? 6'd2 : (npl == 3'd3 || npl == 3'd4) ? 6'd0 : (npl >= 3'd5) ? 6'd1 : 6'd3;
-                    end
+                    if (xi_v != 2'd2) begin xi_v<=xi_v+2'd1; ra<=5'(xi_v+2'd1); rb<=5'(xi_v+2'd1); end
+                    else if (npl == 3'd7) cs<=X_COL;
+                    else begin xi_pl<=npl; xi_v<=2'd0; ra<=5'd0; rb<=5'd0; akb<=akb_of(npl); end
                 end
-                X_COL: if (x_c == 5'd21) cs<=X_JUDGE;
+                X_COL: if (xc_pl == 3'd7) cs<=X_JUDGE;
                 X_JUDGE: begin                                           // the input triangle's verdict per plane
                     if (|x_all) cs<=S_DONE;                              // entirely outside one plane: nothing
                     else if (x_any == 7'd0) begin ok<=4'd1; pass<=1'b1; cs<=O_VALID; end   // inside everything: the triangle as it is, no copy
                     else if (x_any[0]) begin                             // plane 0 clips: its prescanned distances
-                        for (int i = 0; i < 3; i++) dv[i]<=xdv[0][i];
+                        for (int i = 0; i < 3; i++) dv[i]<=xd[i];
                         any_out<=1'b1; all_out<=1'b0; ei<=4'd0; n_out<=4'd0; cs<=E_EDGE;
                     end else cs<=P_SKIP;                                 // plane 0 untouched: P_SKIP advances to the first clipping plane
                 end
@@ -288,10 +358,10 @@ module clip_near #(
                 D_ISS: begin
                     if (fvv) begin
                         case (plane)
-                            3'd0:    begin as_in<=1'b1; as_a<=atta; as_b<=cw(WEPS); as_op<=1'b1; end  // w - eps
-                            3'd1:    begin as_in<=1'b1; as_a<=attb; as_b<=z0 ? '0 : atta; as_op<=1'b0; end   // z + w (z0: z + 0)
-                            3'd2:    begin as_in<=1'b1; as_a<=atta; as_b<=attb; as_op<=1'b1; end      // w - z
-                            default: begin mu_in<=1'b1; mu_a<=cw(gconst); mu_b<=atta; xyq[xy_wp]<=attb; xyq_hi[xy_wp]<=plane[0]; xy_wp<=xy_wp+4'd1; end   // g w, then - x / y
+                            3'd0:    begin as_in<=1'b1; as_op<=1'b1; end      // w - eps
+                            3'd1:    begin as_in<=1'b1; as_op<=1'b0; end      // z + w (z0: z + 0)
+                            3'd2:    begin as_in<=1'b1; as_op<=1'b1; end      // w - z
+                            default: begin mu_in<=1'b1; xyq[xy_wp]<=attb; xyq_hi[xy_wp]<=plane[0]; xy_wp<=xy_wp+4'd1; end   // g w, then - x / y
                         endcase
                     end
                     if (vi == n_in - 4'd1) begin fvv<=1'b0; cs<=D_COL; end
@@ -315,12 +385,12 @@ module clip_near #(
                 end
                 // t = d_in / (d_in - d_out): den, r0 = rcp(den rounded to the shader format), then in the clip format
                 // den r0, 2 - den r0, r0 (2 - den r0), and d_in times that
-                T_DEN:  begin as_a<=din; as_b<=dout; as_op<=1'b1; as_in<=1'b1; cs<=T_DENW; end
+                T_DEN:  begin as_op<=1'b1; as_in<=1'b1; cs<=T_DENW; end
                 T_DENW: if (as_v) begin den<=as_r; rc_x<=c24(as_r); rc_in<=1'b1; cs<=T_RCPW; end
-                T_RCPW: if (rc_v) begin r0<=cw(rc_r); mu_a<=den; mu_b<=cw(rc_r); mu_in<=1'b1; cs<=T_N1W; end
-                T_N1W:  if (mu_v) begin as_a<=TWO; as_b<=mu_r; as_op<=1'b1; as_in<=1'b1; cs<=T_N2W; end
-                T_N2W:  if (as_v) begin mu_a<=r0; mu_b<=as_r; mu_in<=1'b1; cs<=T_N3W; end
-                T_N3W:  if (mu_v) begin mu_a<=din; mu_b<=mu_r; mu_in<=1'b1; cs<=T_MULW; end
+                T_RCPW: if (rc_v) begin r0<=cw(rc_r); mu_in<=1'b1; cs<=T_N1W; end
+                T_N1W:  if (mu_v) begin as_op<=1'b1; as_in<=1'b1; cs<=T_N2W; end
+                T_N2W:  if (as_v) begin mu_in<=1'b1; cs<=T_N3W; end
+                T_N3W:  if (mu_v) begin mu_in<=1'b1; cs<=T_MULW; end
                 T_MULW: if (mu_v) begin treg<=mu_r; cs<=L_START; end
                 // the lerp xmem[xs][k] = in + t (out - in) of every enabled attribute k, pipelined (the block above the case)
                 L_START: begin                                            // attribute 0 (x) on the ports, the queues empty
@@ -348,7 +418,7 @@ module clip_near #(
                     else if (!orig) begin plane<=pn; cs<=D_START; end
                     else if (!x_any[pn]) begin plane<=pn; cs<=P_SKIP; end   // untouched: on to the plane after
                     else begin                                                // the first clipping plane: its prescanned distances
-                        plane<=pn; for (int i = 0; i < 3; i++) dv[i]<=xdv[pn][i];
+                        plane<=pn; for (int i = 0; i < 3; i++) dv[i]<=xd[i];
                         any_out<=1'b1; all_out<=1'b0; ei<=4'd0; n_out<=4'd0; cs<=E_EDGE;
                     end
                 end
@@ -358,10 +428,11 @@ module clip_near #(
                     reg [4:0] np; np = nxt_pr(pr);
                     if (np >= 5'(NPAIR)) begin                      // the vertex's last enabled pair
                         pr<=5'd0; ak<=6'd0; akb<=6'd1;
-                        if (ov == 2'd2) cs<=O_VALID;
+                        if (ov == 2'd2) cs<=O_LAND;
                         else begin ov<=ov+2'd1; ra<=tri_ref(ov+2'd1, ok); rb<=tri_ref(ov+2'd1, ok); end
                     end else begin pr<=np; ak<=6'(2*np); akb<=6'(2*np+1); end
                 end
+                O_LAND:  cs<=O_VALID;                                // (the last pair is being rounded)
                 O_VALID: begin tri_valid<=1'b1; cs<=O_HOLD; end
                 O_HOLD:  if (tri_ack) begin
                     if (ok + 4'd2 >= n_in) cs<=S_DONE;                                  // (0, k, k+1) was the last
@@ -372,10 +443,42 @@ module clip_near #(
             endcase
         end
     end
-    // the output pair's register and write (no reset: a stray write after a reset lands in words no triangle is read from)
     always @(posedge clk) begin
-        ow_v <= (cs == O_PAIR); ow_oh <= (3*NPAIR)'(1) << (7'(ov)*7'(NPAIR) + 7'(pr)); ow_a <= atta; ow_b <= attb;
-        if (ow_v) for (int g = 0; g < 3*NPAIR; g++) if (ow_oh[g]) begin twe[g] <= c24(ow_a); two[g] <= c24(ow_b); end
+        prof_work <= (cs != S_IDLE) && (cs != O_VALID) && (cs != O_HOLD) && (cs != S_DONE);
+        prof_full <= (cs == S_IDLE) && start && !t_accept;
+    end
+    // the output pair's registers and write (no reset: a stray write after a reset lands in words no triangle is read from)
+    always @(posedge clk) begin
+        ow_v <= (cs == O_PAIR); ow_i <= 7'(ov)*7'(NPAIR) + 7'(pr); ow_a <= atta; ow_b <= attb;
+        or_a <= c24(ow_a); or_b <= c24(ow_b);
+        for (int g = 0; g < 3*NPAIR; g++) begin
+            or_oh[g] <= ow_v && (ow_i == 7'(g));
+            if (or_oh[g]) begin twe[g] <= or_a; two[g] <= or_b; end
+        end
+    end
+    // the operands of the two shared units, loaded every cycle (as_in / mu_in say when they count). The fetch ports' words
+    // come last in the selection. The adder: a product as it lands (the lerp: in + t (out - in); t: 2 - den r0; a guard
+    // plane: its subtraction), else t's denominator, the lerp's difference or the distance of plane 0, 1 or 2; the
+    // multiplier: a guard plane's product, else a step of t or of the lerp
+    wire        iss   = (cs == X_ISS) | (cs == D_ISS);
+    wire [2:0]  ipl   = (cs == X_ISS) ? xi_pl : plane;
+    wire        lrp   = (cs == L_RUN) | (cs == L_DRAIN);
+    wire [W-1:0]  ig  = (ipl == 3'd3) ? gxhi : (ipl == 3'd4) ? gxlo : (ipl == 3'd5) ? gyhi : gylo;
+    wire [WC-1:0] xyh = xyq[xy_rp];
+    wire        xyh_hi = xyq_hi[xy_rp];
+    wire        sa_a  = ~mu_v & iss & ~ipl[0];                                        // as_a: port a (planes 0, 2)
+    wire        sa_b  = ~mu_v & ((cs == L_RUN) | (iss & ipl[0]));                     //       port b (the lerp, plane 1)
+    wire        sb_a  = ~mu_v & ((cs == L_RUN) | (iss & ipl[0] & ~z0));               // as_b: port a (the lerp, plane 1: z + w)
+    wire        sb_b  = ~mu_v & iss & ipl[1];                                         //       port b (plane 2)
+    wire [WC-1:0] a_oth = mu_v ? (lrp ? inq[inq_rp] : (cs == T_N1W) ? TWO : xyh_hi ? mu_r : xyh) : (cs == T_DEN) ? din : '0;
+    wire [WC-1:0] b_oth = mu_v ? ((lrp | (cs == T_N1W) | ~xyh_hi) ? mu_r : xyh) : (cs == T_DEN) ? dout :
+                          (iss & (ipl == 3'd0)) ? cw(WEPS) : '0;
+    wire [WC-1:0] m_oth = iss ? '0 : (cs == T_RCPW) ? cw(rc_r) : (cs == T_N3W) ? mu_r : as_r;
+    always @(posedge clk) begin
+        as_a <= ({WC{sa_a}} & atta) | ({WC{sa_b}} & attb) | a_oth;
+        as_b <= ({WC{sb_a}} & atta) | ({WC{sb_b}} & attb) | b_oth;
+        mu_a <= iss ? cw(ig) : (cs == T_RCPW) ? den : (cs == T_N2W) ? r0 : (cs == T_N3W) ? din : treg;
+        mu_b <= ({WC{iss}} & atta) | m_oth;
     end
     // synthesis translate_off
     // the lerp's queues: a write never lands on an entry still waiting, a read never finds its queue empty
@@ -385,6 +488,9 @@ module clip_near #(
         if (as_v && kq_wp == kq_rp) $fatal(1, "clip_near: an adder result that no issue owns");
         if (mu_v && inq_wp == inq_rp) $fatal(1, "clip_near: a product that no difference owns");
     end
+    // a product never lands in the cycle of an issue of plane 0, 1 or 2 or of t's denominator: the adder takes one pair
+    always @(posedge clk) if (!rst && mu_v && ((cs == T_DEN) || (cs == X_ISS && xi_pl < 3'd3) || (cs == D_ISS && fvv && plane < 3'd3)))
+        $fatal(1, "clip_near: a product lands in the cycle of another issue to the adder");
     // synthesis translate_on
 endmodule
 `default_nettype wire

@@ -44,11 +44,9 @@ set_input_delay -clock eth_rxc -min -0.5 $rgmii_rx_in -clock_fall -add_delay
 # clock delay (1.6 ns fast / ~2.9 ns slow corner) exceeds the pad->IBUF->IDELAY data delay
 # (0.8 / ~1.6 ns at tap 0), so each edge captures the data launched by that same edge, 0.4-0.8 ns after
 # its latest transition and 2.2-2.6 ns before the next one. Vivado's default edge pairing (next edge)
-# does not describe this and reported a meaningless -3.6 ns hold. The working point (PHY RXDLY bit and
-# IDELAY tap) is chosen on hardware by host/fb/eth_rx_sweep.py and set at run time (REG message).
-# Measured on board A, 1000 Mbit/s: RXDLY off -> error-free taps 0..11 (fails from 12);
-# RXDLY on -> taps 7..31 (fails at 5..6). Power-up default: RXDLY on, tap 19 (>= 12 taps = 0.94 ns
-# measured clean on both sides). 100 Mbit/s works at the same setting.
+# does not describe this. The working point (PHY RXDLY bit and IDELAY tap) is chosen on the board by
+# host/fb/eth_rx_sweep.py and set at run time (REG message). Power-up default: RXDLY on, tap 19, the
+# centre of the error-free taps 7..31 at 1000 Mbit/s; 100 Mbit/s works at the same setting.
 set_false_path -from $rgmii_rx_in
 # Transmit: TXC and data leave through identical ODDRs from the same clock; the PHY adds the 2 ns TX
 # clock delay (TXDLY set over MDIO). Source-synchronous by structure, not timed at the pins.

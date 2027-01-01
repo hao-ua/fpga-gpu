@@ -132,11 +132,11 @@ module tb_board_b;
         $display("ok: JTAG USER2 present + read-back, 3 malformed scans ignored, harness errors %0d (the NOP)", sw(16));
         // ---- LINKCTL (op 0x06, executed by board_b_core, ignored by the harness without an error) ----
         wait_idle(); e0 = sw(16);
-        if (dut.linkctl !== 32'h1) report($sformatf("LINKCTL power-up %08h, expected 1", dut.linkctl));
+        if (dut.u_cmd.linkctl !== 32'h1) report($sformatf("LINKCTL power-up %08h, expected 1", dut.u_cmd.linkctl));
         cmd({8'h06, 24'h0, 32'h0}); wait_idle();
-        if (dut.linkctl !== 32'h0 || dut.u_link.fill_en !== 1'b0) report("LINKCTL 0 not applied");
+        if (dut.u_cmd.linkctl !== 32'h0 || dut.u_link.fill_en !== 1'b0) report("LINKCTL 0 not applied");
         cmd({8'h06, 24'h0, 32'h1}); wait_idle();
-        if (dut.linkctl !== 32'h1 || sw(16) != e0) report($sformatf("LINKCTL 1: %08h, harness errors %0d -> %0d", dut.linkctl, e0, sw(16)));
+        if (dut.u_cmd.linkctl !== 32'h1 || sw(16) != e0) report($sformatf("LINKCTL 1: %08h, harness errors %0d -> %0d", dut.u_cmd.linkctl, e0, sw(16)));
         else $display("ok: LINKCTL op 0x06 (fill words off / on), no harness error");
         // ---- MEMTEST ----
         wait_idle(); e0 = sw(16);

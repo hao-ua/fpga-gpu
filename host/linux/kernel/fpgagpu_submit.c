@@ -231,6 +231,7 @@ static int fg_send_stream(struct fpgagpu_device *fdev, const u8 *c, u32 bytes)
 
 	if (!batch)
 		return -ENOMEM;
+	fdev->fence_behind = true;
 	while (p < bytes && !r) {
 		u8 type = c[p];
 		u32 blen = get_unaligned_le16(c + p + 2), padded = ALIGN(blen, 4), n = 4 + padded;
@@ -262,13 +263,20 @@ static int fg_send_stream(struct fpgagpu_device *fdev, const u8 *c, u32 bytes)
 	return r;
 }
 
-/* a FENCE of its own: its seq is the fence */
-static int fg_send_fence(struct fpgagpu_device *fdev, u32 *fence)
+/* a FENCE of its own: its seq is the fence. Called with submit_lock held */
+int fg_send_fence(struct fpgagpu_device *fdev, u32 *fence)
 {
 	u8 b[4];
+	int r;
 
 	put_unaligned_le32(++fdev->fence_id, b);
-	return fg_net_send_seq(&fdev->net, FG_T_FENCE, b, sizeof(b), fence, SEND_TIMEOUT_MS);
+	r = fg_net_send_seq(&fdev->net, FG_T_FENCE, b, sizeof(b), fence, SEND_TIMEOUT_MS);
+	if (!r) {
+		fdev->fence_last = *fence;
+		fdev->fence_sent = true;
+		fdev->fence_behind = false;
+	}
+	return r;
 }
 
 int fpgagpu_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)

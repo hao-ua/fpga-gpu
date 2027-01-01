@@ -140,7 +140,32 @@ STATUS_NAMES = [
     # held back (no quad followed: dropped), TRI items sent for a visit that sent no quad, blocks an occluder pair lowered
     "a_cz_culled", "a_cz_quads_sent", "a_tri_sent", "a_tri_held", "a_tri_noquad", "a_cz_blocks",
     # layout 13: bands A's walk left out (FLUSH flags bit 10: nothing binned, not reached by the clear), cumulative
-    "a_bands_skipped"]
+    "a_bands_skipped",
+    # layout 14: where A's setup time goes, cumulative (a_geom / a_setup). The front: cycles it waits for a vertex between /
+    # within primitives, a vertex is blocked by the previous stream, the positions ahead are late, the clipper works (beyond
+    # the trivial accept), the per-vertex setup path runs, an accepted primitive waits for the back. The back: busy, waiting
+    # for the stream's depth differences, for the reciprocal chain, for the record's bursts or the push (and of that: the
+    # push alone), the record writer refused by the arbiter. EVENTS: primitives into the clipper's full path, primitives
+    # rejected. Then cycles the binner's writes are refused, the geometry is busy with nothing running (a queued draw
+    # state, a program load, the bin clear), a triangle's positions wait for the grant (all; a draw's first: a draw
+    # boundary); the front without a vertex while the feed alone is busy / the vertex core computes / a finished warp is
+    # copied out / no draw is in the vertex stage; the DDR controller (all ports): commands refused, write data refused,
+    # read / write switches (events)
+    "a_su_starve", "a_su_starve_mid", "a_su_strm", "a_su_law", "a_su_clip", "a_su_set", "a_su_back",
+    "a_su_bbusy", "a_su_b_dz", "a_su_b_chain", "a_su_b_wr", "a_su_b_push", "a_su_wwait", "a_clip_in", "a_su_rej",
+    "a_bin_wwait", "a_geom_other", "a_pa_wait", "a_pa_first_wait",
+    "a_su_nov_feed", "a_su_nov_core", "a_su_nov_copy", "a_su_nov_nodraw",
+    "a_mig_cmd_wait", "a_mig_wdf_wait", "a_mig_rw_sw"]
+A_SU_NAMES = [("front waits for a vertex", "a_su_starve"), ("within a primitive", "a_su_starve_mid"),
+              ("behind the stream", "a_su_strm"), ("positions late", "a_su_law"), ("clipping", "a_su_clip"),
+              ("vertex setup", "a_su_set"), ("waits for the back", "a_su_back"),
+              ("back busy", "a_su_bbusy"), ("back waits for dz", "a_su_b_dz"), ("for the chain", "a_su_b_chain"),
+              ("for record/push", "a_su_b_wr"), ("push alone", "a_su_b_push"), ("record writes refused", "a_su_wwait"),
+              ("bin writes refused", "a_bin_wwait"), ("idle-busy", "a_geom_other"), ("positions wait", "a_pa_wait"),
+              ("at draw starts", "a_pa_first_wait"),
+              ("no vertex: feed", "a_su_nov_feed"), ("core computes", "a_su_nov_core"), ("warp copy", "a_su_nov_copy"),
+              ("no draw", "a_su_nov_nodraw"),
+              ("DDR refused commands", "a_mig_cmd_wait"), ("DDR refused data", "a_mig_wdf_wait")]
 B_CYC_NAMES = ["frame", "flush", "band change", "draw change", "FS busy", "band set-up", "stream empty", "ROP stall"]
 # the boards' clk_sys in kHz, for cycle counters -> ms (GPU2_CLK_MHZ, default 120)
 CLK_KHZ = float(os.environ.get("GPU2_CLK_MHZ", "120")) * 1e3
@@ -161,6 +186,18 @@ def a_geom_split(st, st0, frames=1):
     return ("A geometry %.0f kcycles/frame: %s | per frame: loads %.1f draws %.1f prims %.0f | dispatcher idle %.0f k, "
             "geometry wait %.0f k cycles/frame" % (g / 1e3 / frames, parts, ld / frames, dr / frames, d("a_prof_prims") / frames,
                                                    d("a_disp_idle") / 1e3 / frames, d("a_disp_gwait") / 1e3 / frames))
+
+
+def a_setup_split(st, st0, frames=1):
+    """where board A's setup time goes between two STATUS snapshots (layout 14): each counter as a share of the geometry-busy
+    cycles (they overlap, the shares do not add up), then the events per frame"""
+    if st.get("layout", 0) < 14: return "no setup counters (STATUS layout < 14)"
+    d = lambda k: (st[k] - st0[k]) & 0xFFFFFFFF
+    g = d("a_cyc_geom")
+    if g == 0 or frames <= 0: return "A geometry idle"
+    parts = ", ".join("%s %.1f%%" % (n, 100.0 * d(k) / g) for n, k in A_SU_NAMES)
+    return ("A setup: %s | per frame: %.0f read/write switches, %.0f through the clipper's full check, %.0f rejected"
+            % (parts, d("a_mig_rw_sw") / frames, d("a_clip_in") / frames, d("a_su_rej") / frames))
 
 
 def a_cz_split(st, st0, frames=1):
@@ -341,6 +378,30 @@ def decode_link_flags(f):
             "phase": (f >> 16) & 255, "eye": (f >> 24) & 255}
 
 
+def one_chip(st):
+    """both sides in one chip with one memory (STATUS flags bit 29): the design has no board link"""
+    return bool((st.get("flags", 0) >> 29) & 1)
+
+
+def format_pixel_side(st):
+    """the pixel side's lines of a one-chip design's STATUS: the queues between the two sides (in the words where the
+    two-board design counts the link's credit), then the video and the command processor"""
+    def g(k): return st.get(k, 0)
+    bf = decode_b_flags(g("b_flags"))
+    s = ("\n  pixel side: commands queued %d taken %d | command words queued %d taken %d, waited %d cycles | events %d "
+         "| wipes %d | render stream queue %d beats | images created %d, pixels written %d"
+         % (g("fwd"), g("b_cmd_pkts"), g("cr_sent"), g("cr_consumed"), g("cr_wait"), g("b_events"),
+            g("cur_sent_sync") & 0xFFFF, g("rs_pkts_inflight") >> 16, g("b_images"), g("b_pixels")))
+    s += ("\n  video %d mode %d (%s) image %d shown %d | frames %d pixel %d kHz | underruns %d mode errors %d "
+          "| commands %d errors %d"
+          % (bf["video"], bf["mode"], MODE_NAMES.get(bf["mode"], "?"), bf["cur_img"], bf["image_shown"],
+             g("b_frames"), g("b_pix_khz"), g("b_underruns_moderr") >> 16, g("b_underruns_moderr") & 0xFFFF,
+             g("b_cp") & 0xFFFF, g("b_cp") >> 16))
+    xo = [n for b, n in ((28, "SQRT RCPM RSQM"), (29, "CLAMP")) if g("b_flags") >> b & 1]
+    s += "\n  fragment core operations beyond the base set: %s" % (", ".join(xo) if xo else "none")
+    return s
+
+
 def format_status(st):
     fl = decode_flags(st["flags"])
     s = ("build %d up %.1fs calib %d link %d %s fdx %d tap %d rxdly %d adv1000 %d PHYSR %04X BMSR %04X\n"
@@ -352,6 +413,8 @@ def format_status(st):
     s += "  proto exp %(exp_seq)d acc %(acc)d dup %(dup)d gap %(gap)d full %(full)d bad %(bad)d acks %(acks)d | " \
          "queue used %(q_used)d free %(q_free)d | cmds %(cmds)d errs %(errs)d last_err %(last_err)08X@%(last_err_seq)d " \
          "| memtest %(mt_err)d | replies %(replies)d dropped %(replies_dropped)d" % st
+    if "link_flags" in st and one_chip(st):
+        return s + format_pixel_side(st)
     if "link_flags" in st:
         lf, bf = decode_link_flags(st["link_flags"]), decode_b_flags(st["b_flags"])
         s += ("\n  link trained %d far_up %d lock %d B alive %d eye %d | forwarded %d B events %d B status %d "

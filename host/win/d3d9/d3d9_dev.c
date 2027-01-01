@@ -1525,7 +1525,7 @@ HRESULT d3_device_new(IDirect3D9 *d3d, HWND focus, DWORD flags, D3DPRESENT_PARAM
     d->stretch = !strcmp(g2e_get("GPU2_SCALE", "fit"), "stretch");
     /* depth kept reversed (d3_zrev) needs board A's clip at z >= 0; GPU2_REVZ=0 keeps Direct3D's own count, for a comparison; 2 reverses whatever board A is there (one without
        that clip then draws what lies beyond the far plane instead of cutting it: for trying the library on such a board) */
-    d->zrev_ok = g2e_get_int("GPU2_REVZ", 1) == 2 || (g2e_get_int("GPU2_REVZ", 1) && g2r_a_build(d->r) >= G2_A_ZCLIP0);
+    d->zrev_ok = g2e_get_int("GPU2_REVZ", 1) == 2 || (g2e_get_int("GPU2_REVZ", 1) && g2r_a_since(d->r, G2_A_ZCLIP0));
     { static int said; if (!said++) g2e_log("d3d9: depth is kept %s (board A build %d%s)", d->zrev_ok ? "reversed, far at 0" : "as Direct3D counts it", g2r_a_build(d->r), g2e_get_int("GPU2_REVZ", 1) ? "" : ", GPU2_REVZ=0"); }
     if (swap_create(d, &d->pp) < 0) { free(d); return D3DERR_OUTOFVIDEOMEMORY; }
     *pp = d->pp;

@@ -82,6 +82,7 @@ int g2r_image_create_ds_rows(g2r *r, uint16_t *handle, uint32_t *base, uint32_t 
 #define G2R_VOL_D 255
 int g2r_has_3d(g2r *r);
 int g2r_a_build(g2r *r);                             /* board A's build number, read once (ask it outside a pass); < 0: no STATUS */
+int g2r_a_since(g2r *r, int build);                  /* the geometry side has what board A's build `build` brought: that build or a later one, or a one-memory design */
 int g2r_volume_create(g2r *r, uint16_t *handle, uint32_t *base, uint32_t w, uint32_t h, uint32_t d, uint32_t fmt, uint32_t levels, uint32_t usage);
 int g2r_volume_alias(g2r *r, uint16_t *handle, uint32_t base, uint32_t w, uint32_t h, uint32_t d, uint32_t fmt, uint32_t levels, uint32_t usage);
 void g2r_image_destroy(g2r *r, uint16_t handle, uint32_t base);

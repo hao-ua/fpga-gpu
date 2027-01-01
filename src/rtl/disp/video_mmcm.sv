@@ -5,7 +5,7 @@
 //   CLKFBOUT -> BUFG -> CLKFBIN.
 // The static attributes are mode VM_STATIC_MODE, the fastest one, so Vivado times the video domain for the
 // worst case; the display controller reprograms the default mode after power-up.
-// DRP clock = clk (clk_sys, 100 MHz). LOCKED is synchronised into clk; the raw LOCKED goes to the
+// DRP clock = clk (clk_sys). LOCKED is synchronised into clk; the raw LOCKED goes to the
 // pixel-domain reset. A change that does not lock within LOCK_TIMEOUT cycles ends with ok = 0.
 `default_nettype none
 module video_mmcm #(

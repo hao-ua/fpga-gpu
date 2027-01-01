@@ -174,6 +174,162 @@ def clip(tri, gb, z0=0, cf=CFMT):
 def dpos_w(d, cf=CFMT): return (d >> (cf.W - 1)) == 0
 
 
+def quick_accept(tri, gb, z0=0):
+    """clip_near's trivial accept: every vertex certainly inside the seven planes, so clip() returns the triangle as it
+    is. Per vertex: w >= 2^-7 from its sign and exponent; z zero, or finite with |z| <= w as magnitudes (z0: and not
+    negative); |x| < 2^kx w and |y| < 2^ky w from the exponents, 2^kx the largest power of two inside the guard band on
+    both sides. A line: its two ends and end 0 again."""
+    ex = lambda v: (v >> FMT.M) & ((1 << FMT.E) - 1)
+    sg = lambda v: v >> (FMT.W - 1)
+    mag = lambda v: v & ((1 << (FMT.W - 1)) - 1)
+    gxlo, gxhi, gylo, gyhi = gb
+    if sg(gxhi) or ex(gxhi) == 0 or not sg(gxlo) or ex(gxlo) == 0: return False
+    if sg(gyhi) or ex(gyhi) == 0 or not sg(gylo) or ex(gylo) == 0: return False
+    kxe, kye = min(ex(gxhi), ex(gxlo)), min(ex(gyhi), ex(gylo))
+    for v in tri:
+        x, y, z, w = v[:4]
+        if sg(w) or ex(w) < FMT.bias - 7: return False
+        if ex(z) != 0 and (ex(z) == FMT.inf_exp or mag(z) > mag(w) or (z0 and sg(z))): return False
+        if ex(x) != 0 and ex(x) + FMT.bias >= ex(w) + kxe: return False
+        if ex(y) != 0 and ex(y) + FMT.bias >= ex(w) + kye: return False
+    return True
+
+
+def quick_planes(tri, gb, z0=0):
+    """clip_near's cheap look at a triangle, per plane: (rej, need). need bit p clear: every vertex is CERTAINLY INSIDE
+    plane p (its distance has the sign clear), so the prescan leaves the plane out; rej: every vertex is CERTAINLY
+    OUTSIDE one of planes 0..2 (its distance has the sign set), so the triangle is dropped without a scan. The tests
+    are quick_accept's, kept apart per plane: w >= 2^-7 (plane 0); with that, z zero, positive or (not z0) negative
+    with |z| <= w (plane 1); z zero, negative or positive with |z| <= w (plane 2); the exponent rule of x (planes 3, 4)
+    and of y (planes 5, 6). Outside: w finite and negative or below 2^-7's exponent (plane 0); plane 1 with z0: z
+    finite, negative, not zero; without: z and w finite and either w negative (not zero) with z negative or zero, or
+    z negative, at least 2^-7 in magnitude and larger than a w that is not negative; plane 2: w >= 2^-7 and z finite,
+    positive, |z| > w."""
+    ex = lambda v: (v >> FMT.M) & ((1 << FMT.E) - 1)
+    sg = lambda v: v >> (FMT.W - 1)
+    mag = lambda v: v & ((1 << (FMT.W - 1)) - 1)
+    gxlo, gxhi, gylo, gyhi = gb
+    gx_ok = not (sg(gxhi) or ex(gxhi) == 0 or not sg(gxlo) or ex(gxlo) == 0)
+    gy_ok = not (sg(gyhi) or ex(gyhi) == 0 or not sg(gylo) or ex(gylo) == 0)
+    kxe, kye = min(ex(gxhi), ex(gxlo)), min(ex(gyhi), ex(gylo))
+    c = [[], [], [], [], []]; o = [[], [], []]
+    for v in tri:
+        x, y, z, w = v[:4]
+        wok = not sg(w) and ex(w) >= FMT.bias - 7
+        zz, zfin, zs, zle = ex(z) == 0, ex(z) != FMT.inf_exp, bool(sg(z)), mag(z) <= mag(w)
+        wz, wfin, ws = ex(w) == 0, ex(w) != FMT.inf_exp, bool(sg(w))
+        c[0].append(wok)
+        c[1].append(wok and (zz or (zfin and (not zs or (not z0 and zle)))))
+        c[2].append(wok and (zz or (zfin and (zs or zle))))
+        c[3].append(wok and (ex(x) == 0 or ex(x) + FMT.bias < ex(w) + kxe))
+        c[4].append(wok and (ex(y) == 0 or ex(y) + FMT.bias < ex(w) + kye))
+        o[0].append(wfin and (ws or ex(w) < FMT.bias - 7))
+        o[1].append(zfin and ((zs and not zz) if z0 else
+                              (wfin and ((ws and not wz and (zs or zz)) or
+                                         (zs and not zz and ex(z) >= FMT.bias - 7 and (not ws or wz) and not zle)))))
+        o[2].append(wok and not zz and zfin and not zs and not zle)
+    need = (0 if all(c[0]) else 1) | (0 if all(c[1]) else 2) | (0 if all(c[2]) else 4) | \
+           (0 if gx_ok and all(c[3]) else 0x18) | (0 if gy_ok and all(c[4]) else 0x60)
+    return any(all(k) for k in o), need
+
+
+def check_quick_accept(n=60000, seed=4711):
+    """quick_accept against clip(): a triangle it accepts must come out of clip() as one triangle, the input itself.
+    Random vertices crowded around every bound of the rule — z within a few units in the last place of +-w, w around
+    2^-7, x and y around the powers of two beside the guard band, zeros, numbers without an exponent, Inf, NaN — for
+    both clip volumes and two viewports. quick_planes against the planes' distances on the same triangles and on ones
+    with every vertex pushed to the same side of a plane: a plane it leaves out has no vertex outside, a triangle it
+    drops has every vertex outside one of planes 0..2, and quick_accept is quick_planes needing no plane."""
+    rng = random.Random(seed); top = (1 << (FMT.W - 1)) - 1; sgn = 1 << (FMT.W - 1); one = 1 << FMT.M
+    gbs = [guard_consts([enc(640 * 8), enc(640 * 8), enc(480 * 8), enc(480 * 8)]),
+           guard_consts([enc(1920 * 8), enc(1920 * 8), enc(1080 * 8), enc(1080 * 8)])]
+    ex = lambda v: (v >> FMT.M) & ((1 << FMT.E) - 1)
+    def beside(v, k=3): return max(0, min(top, (v & top) + rng.randint(-k, k)))
+    def rnd_w():
+        c = rng.randrange(12)
+        if c == 0: return beside(WEPS) | (sgn if rng.randrange(8) == 0 else 0)
+        if c == 1: return rng.choice([0, sgn, FMT.inf_exp << FMT.M, (FMT.inf_exp << FMT.M) | rng.getrandbits(FMT.M), rng.getrandbits(FMT.M)])
+        if c == 2: return rng.getrandbits(FMT.W)
+        return ((FMT.bias + rng.randint(-8, 10)) << FMT.M) | (rng.getrandbits(FMT.M) if rng.randrange(4) else rng.choice([0, one - 1, 1]))
+    def rnd_z(w):
+        c = rng.randrange(12); s = sgn if rng.randrange(3) == 0 else 0
+        if c < 4: return s | beside(w)                                             # on either plane, or a few units from it
+        if c < 8: return s | max(0, (w & top) - rng.randint(1, 3 * one))            # below w: the same exponent or one or two less
+        if c == 8: return rng.choice([0, sgn, rng.getrandbits(FMT.M), sgn | rng.getrandbits(FMT.M)])
+        if c == 9: return s | (FMT.inf_exp << FMT.M) | rng.choice([0, 0, rng.getrandbits(FMT.M)])
+        return rng.getrandbits(FMT.W)
+    def rnd_xy(w, ke):
+        c = rng.randrange(10); s = sgn if rng.getrandbits(1) else 0
+        e = ex(w) + ke - FMT.bias                                                   # the first exponent the rule refuses
+        if c < 3: return s | (max(1, min(FMT.inf_exp, e - rng.randint(0, 1))) << FMT.M) | rng.choice([0, one - 1, rng.getrandbits(FMT.M)])
+        if c < 8: return s | (max(0, ex(w) - rng.randint(0, 5)) << FMT.M) | rng.getrandbits(FMT.M)
+        if c == 8: return rng.choice([0, sgn, rng.getrandbits(FMT.M)])
+        return rng.getrandbits(FMT.W)
+    acc = new = bad = 0
+    nrej = [0, 0, 0]; nskip = [0] * NPLANE; npart = pbad = 0
+    def side(tri, kxe, kye):
+        """every vertex to the same side of one of planes 0..2 (or beside it): what the cheap look drops"""
+        k = rng.randrange(4)
+        num = lambda lo, hi: ((FMT.bias + rng.randint(lo, hi)) << FMT.M) | rng.choice([0, one - 1, rng.getrandbits(FMT.M)])
+        for v in tri:
+            if k == 0: v[3] = rng.choice([beside(WEPS), (FMT.bias + rng.randint(-20, -7)) << FMT.M | rng.getrandbits(FMT.M),
+                                          sgn | rnd_w(), 0, sgn, rng.getrandbits(FMT.M)])
+            elif k == 1 and rng.randrange(2):
+                # before the near plane with a w that is negative, zero or tiny: behind the eye (both negative, down to the
+                # smallest numbers), or a small w beside a negative z around 2^-7 and around w itself
+                if rng.randrange(2):
+                    v[3] = sgn | rng.choice([num(-30, 8), 1 << FMT.M, num(1 - FMT.bias, 3 - FMT.bias), 0, rng.getrandbits(FMT.M)])
+                    v[2] = rng.choice([0, sgn, rng.getrandbits(FMT.M), sgn | num(-30, 8), sgn | (1 << FMT.M), sgn | num(1 - FMT.bias, 3 - FMT.bias)])
+                else:
+                    w = rng.choice([0, rng.getrandbits(FMT.M), num(-40, -6), num(1 - FMT.bias, 3 - FMT.bias), beside(WEPS)]); v[3] = w
+                    v[2] = sgn | rng.choice([beside(WEPS), beside(w), num(-9, -5), min(top, (w & top) + rng.randint(1, 4 * one)), num(-3, 6)])
+            else:
+                w = ((FMT.bias + rng.randint(-6, 8)) << FMT.M) | rng.getrandbits(FMT.M); v[3] = w
+                zm = rng.choice([min(top, w + rng.randint(0, 2)), min(top, w + rng.randint(1, 4 * one)), beside(w)])
+                v[2] = (sgn if k == 1 else 0 if k == 2 else rng.choice([0, sgn])) | zm
+                v[0], v[1] = rnd_xy(w, kxe), rnd_xy(w, kye)
+    for i in range(n):
+        gb = gbs[i & 1]; z0 = (i >> 1) & 1
+        kxe, kye = min(ex(gb[0]), ex(gb[1])), min(ex(gb[2]), ex(gb[3]))
+        tri = []
+        for _ in range(3):
+            w = rnd_w()
+            tri.append([rnd_xy(w, kxe), rnd_xy(w, kye), rnd_z(w), w, rng.getrandbits(FMT.W)])
+        if rng.randrange(3) == 0:                                                    # one awkward vertex, two easy ones
+            for k in rng.sample(range(3), 2):
+                w = ((FMT.bias + rng.randint(-2, 8)) << FMT.M) | rng.getrandbits(FMT.M)
+                tri[k] = [rnd_xy(w, kxe) if rng.randrange(4) == 0 else 0, 0, max(0, w - rng.randint(0, one)), w, rng.getrandbits(FMT.W)]
+        elif rng.randrange(3) == 0: side(tri, kxe, kye)
+        # the cheap look against the distances of the three vertices to every plane
+        rej, need = quick_planes(tri, gb, z0)
+        gbw = [cw(g) for g in gb]; vw = [[cw(a) for a in v] for v in tri]
+        out = [[not dpos_w(plane_dw(v, p, gbw, z0, CFMT)) for v in vw] for p in range(NPLANE)]
+        wrong = [p for p in range(NPLANE) if not (need >> p) & 1 and any(out[p])]
+        if rej and not any(all(out[p]) for p in range(3)): wrong.append(-1)
+        if (need == 0) != quick_accept(tri, gb, z0): wrong.append(-2)
+        if wrong:
+            pbad += 1
+            if pbad <= 5: print("  the cheap look is wrong (planes", wrong, "):", [[f"{a:06x}" for a in v[:4]] for v in tri], "z0", z0, "need", f"{need:02x}", "rej", rej)
+        if rej:
+            for p in range(3): nrej[p] += all(out[p])
+        elif need:
+            npart += need != 0x7F
+            for p in range(NPLANE): nskip[p] += not (need >> p) & 1
+        if not quick_accept(tri, gb, z0): continue
+        acc += 1
+        new += any(ex(v[2]) != 0 and ex(v[2]) >= ex(v[3]) for v in tri)             # z with w's exponent: the magnitude compare decided
+        want = [tuple([c24(cw(a)) for a in v] for v in tri)]
+        if clip(tri, gb, z0) != want:
+            bad += 1
+            if bad <= 5: print("  accepted, but clip() changes it:", [[f"{a:06x}" for a in v[:4]] for v in tri], "z0", z0)
+    print(f"quick_accept vs clip(): {n} triangles, {acc} accepted ({new} of them by the magnitude compare of z),",
+          "ok" if bad == 0 and new > 500 else f"{bad} WRONG" if bad else "too few accepted: the check is not testing the rule")
+    thin = min(nrej) < 200 or min(nskip) < 200
+    print(f"quick_planes vs the distances: dropped at once by plane 0 / 1 / 2: {nrej}; of the others {npart} scan fewer than seven planes",
+          f"(left out per plane: {nskip}),", f"{pbad} WRONG" if pbad else "too few cases: the check is not testing the rule" if thin else "ok")
+    return bad == 0 and new > 500 and pbad == 0 and not thin
+
+
 def clip_line(va, vb, gb, z0=0, cf=CFMT):
     """a line segment against the seven planes (clip_near, its line mode): None when it lies outside one of them, else
     the (possibly moved) ends — end 0 stays end 0. FP24 in and out, the clip format between."""
@@ -431,7 +587,28 @@ def clip_vectors(nvar=8, n=40, z0=0):
         tris.append([(rng.choice([-1, 0, 1]) * 20000 * w + rng.uniform(-2, 2), rng.choice([-1, 0, 1]) * 20000 * w + rng.uniform(-2, 2),
                       rng.choice([-1, 0, 0, 1]) * 20000 * w, w, rng.uniform(0, 1)) for w in [rng.uniform(0.2, 16) for _ in range(3)]])
     cases = [([mkv(*v) for v in tri]) for tri in tris]
-    with open(f"{GEN}/clipnear_vectors{'_z0' if z0 else ''}.hex", 'w') as fh:
+    # the depth of a perspective view, where z has w's exponent: a little below w (kind 0), on the far plane (1), one unit
+    # in the last place beyond it (2), on the near plane (3), one unit before it (4), negative and inside (5); x and y
+    # inside the view, or with the last exponent the trivial accept takes (6) and the first one it refuses (7). A generator
+    # of its own, so the cases above stay as they were.
+    r2 = random.Random(778); sgn = 1 << (FMT.W - 1); one = 1 << FMT.M
+    ex = lambda q: (q >> FMT.M) & ((1 << FMT.E) - 1)
+    kx, ky = min(ex(gb[0]), ex(gb[1])) - FMT.bias, min(ex(gb[2]), ex(gb[3])) - FMT.bias
+    def deep(kind):
+        w = ((FMT.bias + r2.randint(-3, 8)) << FMT.M) | r2.getrandbits(FMT.M)
+        if w & (one - 1) == one - 1: w -= 1                                # (w + 1 below keeps w's exponent)
+        z = [w - r2.randint(1, one // 4), w, w + 1, sgn | w, sgn | (w + 1), sgn | (w - r2.randint(1, one // 4))][kind if kind < 6 else 0]
+        xy = []
+        for k in (kx, ky):
+            if kind == 6: xy.append((r2.getrandbits(1) << (FMT.W - 1)) | ((ex(w) + k - 1) << FMT.M) | r2.choice([one - 1, r2.getrandbits(FMT.M)]))
+            elif kind == 7: xy.append((r2.getrandbits(1) << (FMT.W - 1)) | ((ex(w) + k) << FMT.M) | r2.choice([0, r2.getrandbits(FMT.M)]))
+            else: xy.append((r2.getrandbits(1) << (FMT.W - 1)) | ((ex(w) - r2.randint(0, 4)) << FMT.M) | r2.getrandbits(FMT.M))
+        return xy + [z, w] + [enc(F(r2.uniform(0, 1) + 0.13 * j).limit_denominator(1 << 14)) for j in range(nvar)]
+    for kind in range(8):
+        cases += [[deep(kind) for _ in range(3)] for _ in range(4)]         # every vertex of the kind
+    cases += [[deep(r2.choice([0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7])) for _ in range(3)] for _ in range(n)]
+    nacc = 0
+    with open(f"{GEN}/clipnear_vectors{'_z0' if z0 else ''}.hex", 'w') as fh, open(f"{GEN}/clipnear_vectors{'_z0' if z0 else ''}_acc.hex", 'w') as fa:
         fh.write(f"{nvar}\n{len(cases)}\n" + " ".join(f"{q:0{hw}x}" for q in gb) + "\n")
         for V in cases:
             out = clip(V, gb, z0)
@@ -439,7 +616,12 @@ def clip_vectors(nvar=8, n=40, z0=0):
             fh.write(f"{len(out)}\n")
             for t3 in out:
                 for v in t3: fh.write(" ".join(f"{q:0{hw}x}" for q in v) + "\n")
-    print(f"clipnear_vectors{'_z0' if z0 else ''}.hex: {len(cases)} triangles, nvar {nvar}")
+            qa = quick_accept(V, gb, z0); nacc += qa
+            assert not qa or out == [tuple(V)], "the trivial accept takes a triangle clip() changes"
+            rej, need = quick_planes(V, gb, z0)
+            assert not rej or out == [], "the cheap look drops a triangle clip() keeps"
+            fa.write(f"{int(qa)} {int(rej)} {need:02x}\n")                  # the trivial accept's verdict and the cheap look's (dropped, planes to scan) per case (tb_clip_near checks the RTL's)
+    print(f"clipnear_vectors{'_z0' if z0 else ''}.hex: {len(cases)} triangles ({nacc} accepted at once), nvar {nvar}")
     # lines (the clipper's line mode): the two ends, then 0 (dropped) or 1 and the two ends clip_line() returns
     lines = [[(0.2, 0.1, 0.0, 1.0, 0.5), (0.4, -0.3, 0.0, 2.0, 1.0)],                                 # inside
              [(0.2, 0.1, 0.0, 1.0, 0.5), (0.4, -0.3, 0.0, -0.5, 1.0)],                                # end 1 behind the eye
@@ -460,8 +642,9 @@ def clip_vectors(nvar=8, n=40, z0=0):
         lines.append([(rng.choice([-1, 0, 1]) * 20000 * w + rng.uniform(-2, 2), rng.choice([-1, 0, 1]) * 20000 * w + rng.uniform(-2, 2),
                        rng.choice([-1, 0, 0, 1]) * 20000 * w, w, rng.uniform(0, 1)) for w in [rng.uniform(0.2, 16) for _ in range(2)]])
     lcases = [[mkv(*v) for v in ln] for ln in lines]
-    kept = 0
-    with open(f"{GEN}/clipnear_lines{'_z0' if z0 else ''}.hex", 'w') as fh:
+    lcases += [[deep(r2.choice([0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7])) for _ in range(2)] for _ in range(n)]   # z beside w, as the triangles above
+    kept = nacc = 0
+    with open(f"{GEN}/clipnear_lines{'_z0' if z0 else ''}.hex", 'w') as fh, open(f"{GEN}/clipnear_lines{'_z0' if z0 else ''}_acc.hex", 'w') as fa:
         fh.write(f"{nvar}\n{len(lcases)}\n" + " ".join(f"{q:0{hw}x}" for q in gb) + "\n")
         for V in lcases:
             out = clip_line(V[0], V[1], gb, z0)
@@ -470,7 +653,12 @@ def clip_vectors(nvar=8, n=40, z0=0):
             if out is not None:
                 kept += 1
                 for v in out: fh.write(" ".join(f"{q:0{hw}x}" for q in v) + "\n")
-    print(f"clipnear_lines{'_z0' if z0 else ''}.hex: {len(lcases)} lines, {kept} kept")
+            qa = quick_accept([V[0], V[1], V[0]], gb, z0); nacc += qa
+            assert not qa or out == (V[0], V[1]), "the trivial accept takes a line clip_line() changes"
+            rej, need = quick_planes([V[0], V[1], V[0]], gb, z0)
+            assert not rej or out is None, "the cheap look drops a line clip_line() keeps"
+            fa.write(f"{int(qa)} {int(rej)} {need:02x}\n")
+    print(f"clipnear_lines{'_z0' if z0 else ''}.hex: {len(lcases)} lines, {kept} kept ({nacc} accepted at once)")
 
 
 def wide_vectors(n=6000):
@@ -514,6 +702,7 @@ def wide_vectors(n=6000):
 def main():
     a = sys.argv[1:]
     if '--check' in a: sys.exit(0 if check_dz_grad() else 1)
+    if '--acceptcheck' in a: sys.exit(0 if check_quick_accept() else 1)
     if '--clipvec' in a: clip_vectors(); clip_vectors(z0=1); wide_vectors(); return
     seed, mode, nv, nidx, indexed, u8, first, ioff, types, far = parse_args(a)
     d = build_draw(seed, mode, nv, nidx, indexed, u8, first, ioff, types, far=far, proj='--noproj' not in a)

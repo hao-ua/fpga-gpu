@@ -32,10 +32,9 @@ module float_mul #(
     assign in_ready = 1'b1;
 
     // ---- unpack ----
-    function automatic [MAN_W:0] sig_of(input [W-1:0] x);
-        sig_of = (|x[W-2:MAN_W]) ? {1'b1, x[MAN_W-1:0]} : '0;  // FTZ: exp==0 -> 0
-    endfunction
-
+    // The significands are {1, mantissa} whatever the exponent: a zero operand (FTZ: exp == 0) is a class of its own
+    // (res_zero / res_nan below decide the result alone, the product is not looked at), so the exponent's zero test
+    // does not gate the multiplier's inputs.
     // (B_PRE: for a zero, an infinity or a NaN the class decides the result alone, so pb_exp / pb_man are not looked at)
     wire             s_a = a[W-1],           s_b = B_PRE ? pb_sign : b[W-1];
     wire [EXP_W-1:0] e_a = a[W-2:MAN_W],      e_b = B_PRE ? pb_exp : b[W-2:MAN_W];
@@ -55,8 +54,8 @@ module float_mul #(
         v0       <= in_valid;
         s0       <= s_a ^ s_b;
         esum0    <= $signed({2'b0, e_a}) + $signed({2'b0, e_b}) - BIAS;
-        siga0    <= sig_of(a);
-        sigb0    <= B_PRE ? {1'b1, pb_man} : sig_of(b);
+        siga0    <= {1'b1, a[MAN_W-1:0]};
+        sigb0    <= {1'b1, B_PRE ? pb_man : b[MAN_W-1:0]};
         res_nan0 <= a_nan | b_nan | (a_inf & b_zero) | (b_inf & a_zero);
         res_inf0 <= (a_inf | b_inf);
         res_zero0<= (a_zero | b_zero);

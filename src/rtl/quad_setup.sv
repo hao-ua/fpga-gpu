@@ -23,6 +23,8 @@ module quad_setup #(
     parameter int MAN_W = 16,
     parameter int TAGW  = 8,
     parameter int NT    = 4,                      // triangle slots
+    parameter bit ADD3  = 1'b1,                   // the MADs' adders in 3 stages instead of 5 (float_addsub TWO_PATH, FP24
+                                                  // only): the same results, LAT 4 cycles shorter
     localparam int W    = 1 + EXP_W + MAN_W,
     localparam int SW   = $clog2(NT)
 )(
@@ -56,7 +58,7 @@ module quad_setup #(
     // the block's own reset register: one cycle behind the input, replicated by synthesis near its loads
     (* max_fanout = 64 *) reg rst_q = 1'b1;
     always @(posedge clk) rst_q <= rst;
-    localparam int MUL_LAT = 3, MADD_LAT = 3 + ((MAN_W <= 10) ? 3 : 5), RCP_LAT = 10, I2F_LAT = 2;
+    localparam int MUL_LAT = 3, MADD_LAT = 3 + ((MAN_W <= 10 || ADD3) ? 3 : 5), RCP_LAT = 10, I2F_LAT = 2;
     localparam int FL = 2 + I2F_LAT + MUL_LAT;          // the integer front: steps (2), i2f, x R -> the mus
     // stage times (cycles after the input register)
     localparam int T_W1 = MUL_LAT;                     // MAD(mu1, q1, mu0*q0) starts
@@ -193,18 +195,18 @@ module quad_setup #(
 
     // ---------------------------------------------------------------- z
     wire z1_v, z2_v; wire [W-1:0] z1_r, z2_r;
-    float_madd #(EXP_W, MAN_W) u_z1 (.clk, .rst(rst_q), .in_valid(i_v), .sub(1'b0), .a(i_mu1), .b(s_dz1[i_sl]),
+    float_madd #(.EXP_W(EXP_W), .MAN_W(MAN_W), .ADD_TP(ADD3)) u_z1 (.clk, .rst(rst_q), .in_valid(i_v), .sub(1'b0), .a(i_mu1), .b(s_dz1[i_sl]),
         .c(s_z0[i_sl]), .out_valid(z1_v), .result(z1_r), .prod_o());
-    float_madd #(EXP_W, MAN_W) u_z2 (.clk, .rst(rst_q), .in_valid(z1_v), .sub(1'b0), .a(d_mu2[T_Z2]),
+    float_madd #(.EXP_W(EXP_W), .MAN_W(MAN_W), .ADD_TP(ADD3)) u_z2 (.clk, .rst(rst_q), .in_valid(z1_v), .sub(1'b0), .a(d_mu2[T_Z2]),
         .b(s_dz2[d_sl[T_Z2]]), .c(z1_r), .out_valid(z2_v), .result(z2_r), .prod_o());
 
     // ---------------------------------------------------------------- 1 / w and the weights
     wire w0_v, w1_v, w2_v; wire [W-1:0] w0_r, w1_r, w2_r, t1_r, t2_r;
     float_mul  #(EXP_W, MAN_W) u_w0 (.clk, .rst(rst_q), .in_valid(i_v), .a(i_mu0), .b(s_q0[i_sl]), .in_ready(),
         .out_valid(w0_v), .result(w0_r));
-    float_madd #(EXP_W, MAN_W) u_w1 (.clk, .rst(rst_q), .in_valid(w0_v), .sub(1'b0), .a(d_mu1[T_W1]), .b(s_q1[d_sl[T_W1]]),
+    float_madd #(.EXP_W(EXP_W), .MAN_W(MAN_W), .ADD_TP(ADD3)) u_w1 (.clk, .rst(rst_q), .in_valid(w0_v), .sub(1'b0), .a(d_mu1[T_W1]), .b(s_q1[d_sl[T_W1]]),
         .c(w0_r), .out_valid(w1_v), .result(w1_r), .prod_o(t1_r));
-    float_madd #(EXP_W, MAN_W) u_w2 (.clk, .rst(rst_q), .in_valid(w1_v), .sub(1'b0), .a(d_mu2[T_W2]), .b(s_q2[d_sl[T_W2]]),
+    float_madd #(.EXP_W(EXP_W), .MAN_W(MAN_W), .ADD_TP(ADD3)) u_w2 (.clk, .rst(rst_q), .in_valid(w1_v), .sub(1'b0), .a(d_mu2[T_W2]), .b(s_q2[d_sl[T_W2]]),
         .c(w1_r), .out_valid(w2_v), .result(w2_r), .prod_o(t2_r));
     // the products mu_k * q_k appear MUL_LAT cycles after their MAD starts; hold them until the reciprocal is ready
     reg [W-1:0] d_t1 [T_W1+MUL_LAT+1:T_L], d_t2 [T_W2+MUL_LAT+1:T_L];

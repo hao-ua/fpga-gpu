@@ -69,7 +69,7 @@ endfunction
 
 // Training streams: while the far UP is low the framer sends a known
 // pseudo-random sequence — data-like, so the receiver trains on the eye real traffic will see
-// (a fixed toggling pattern measured a square-wave eye with no inter-symbol interference).
+// (a fixed toggling pattern has a square wave's eye, with no inter-symbol interference).
 localparam [31:0] LINK_TSEED_LO = 32'h2545F491;      // seeds (must be non-zero)
 localparam [31:0] LINK_TSEED_HI = 32'h9E3779B9;
 

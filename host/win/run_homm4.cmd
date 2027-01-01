@@ -1,13 +1,15 @@
 @echo off
 rem run_on_fpga.cmd - Heroes of Might and Magic IV on the FPGA GPU, from a copy: the install stays as it is.
-rem 1024 x 768 x 16, board B's own 1024 x 768 mode (shown 1:1 in the middle of 1280 x 800 on a board B without that mode); the picture is on board B's HDMI monitor.
+rem 1024 x 768 x 16, the board's own 1024 x 768 mode (shown 1:1 in the middle of 1280 x 800 on a build without that mode); the picture is on the board's HDMI monitor.
 rem   run_on_fpga.cmd         play; the log is in the copy, fpga_gpu.log
 rem   run_on_fpga.cmd check   everything but starting the game: copies it the first time, about 970 MB
 rem GOG ships its own ddraw.dll, a wrapper over Direct3D 9, beside the game: it is left out of the copy, or the game would use it and not ours.
 rem This file sits beside the game. host\win\run_homm4.cmd in the repository is the same file. The library is the build in the
 rem host\win folder this file is in, else GPU2_REPO's: beside the game, GPU2_REPO must be the repository.
+rem The game is in HOMM4_DIR, else in GOG Galaxy's default folder.
 setlocal
-set "GAME=C:\Program Files\GOG Galaxy\Games\HoMM 4 Complete"
+set "GAME=%HOMM4_DIR%"
+if not defined GAME set "GAME=C:\Program Files\GOG Galaxy\Games\HoMM 4 Complete"
 set "COPY=%LOCALAPPDATA%\gpu2\homm4"
 set "WIN=%GPU2_REPO%\host\win"
 if exist "%~dp0build.ps1" set "WIN=%~dp0."
@@ -15,10 +17,11 @@ set "DLL=%WIN%\build\x86\ddraw\ddraw.dll"
 
 if not exist "%DLL%" (echo no ddraw.dll at %DLL%: build it with host\win\build.ps1 -Arch x86 -Target ddraw, and set GPU2_REPO to the repository & goto fail)
 for %%g in (heroes4.exe Warlords_og.exe NFSHP2.exe openarena.exe) do tasklist /fi "imagename eq %%g" | find /i "%%g" >nul && (echo %%g is running and only one program can use the boards: close it first & goto fail)
-rem board A: GPU2_IP (an address or a host name), else the address it falls back to without a DHCP lease
+rem the board: GPU2_IP (an address or a host name), else the address the one-chip board falls back to without a DHCP lease.
+rem The library reads the same variable.
+if not defined GPU2_IP set "GPU2_IP=192.168.1.11"
 set "BOARD=%GPU2_IP%"
-if not defined BOARD set "BOARD=192.168.1.10"
-ping -n 1 -w 1000 %BOARD% | find "TTL=" >nul || (echo board A does not answer at %BOARD%: are the boards on? & goto fail)
+ping -n 1 -w 1000 %BOARD% | find "TTL=" >nul || (echo the board does not answer at %BOARD%: is it on? & goto fail)
 
 if not exist "%COPY%\copied.ok" (
     echo copying the game, once, about 970 MB

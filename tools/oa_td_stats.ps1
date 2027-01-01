@@ -9,7 +9,7 @@ foreach ($t in ($Tags -join ',') -split ',') {
     $td = if (Test-Path $q) { (Select-String -Path $q -Pattern 'frames.*seconds' | Select-Object -Last 1).Line } else { 'no qconsole.log' }
     $bf = @(); $fs = @(); $st = @(); $fl = @(); $rop = @(); $fps = @(); $res = 0; $lost = 0; $geo = @(); $walk = @()
     foreach ($l in Get-Content $g) {
-        if ($l -match 'stats: ([\d.]+) fps .*EVENTs lost (\d+), resent (\d+).*B last frame ([\d.]+) ms: flush (\d+)% band \d+% draw \d+% FS (\d+)% setup \d+% starved (\d+)% ROP (\d+)%.*geometry ([\d.]+) ms, walk ([\d.]+) ms') {
+        if ($l -match 'stats: ([\d.]+) fps .*EVENTs lost (\d+), resent (\d+).*B last frame ([\d.]+) kcycles: flush (\d+)% band \d+% draw \d+% FS (\d+)% setup \d+% starved (\d+)% ROP (\d+)%.*geometry ([\d.]+) kcycles, walk ([\d.]+) kcycles') {
             $fps += [double]$Matches[1]; $lost += [int]$Matches[2]; $res += [int]$Matches[3]; $bf += [double]$Matches[4]
             $fl += [int]$Matches[5]; $fs += [int]$Matches[6]; $st += [int]$Matches[7]; $rop += [int]$Matches[8]; $geo += [double]$Matches[9]; $walk += [double]$Matches[10]
         }
@@ -17,7 +17,7 @@ foreach ($t in ($Tags -join ',') -split ',') {
     $n = $bf.Count
     "== $t : $td"
     if ($n -gt 0) {
-        "   {0} samples | fps mean {1:N1} median {2:N1} | B last frame median {3:N1} ms (mean {4:N1}) | FS {5:N0}% starved {6:N0}% flush {7:N0}% ROP {8:N0}% | A geometry {9:N1} ms walk {10:N1} ms | EVENTs lost {11} resent {12}" -f `
+        "   {0} samples | fps mean {1:N1} median {2:N1} | B last frame median {3:N0} kcycles (mean {4:N0}) | FS {5:N0}% starved {6:N0}% flush {7:N0}% ROP {8:N0}% | A geometry {9:N0} kcycles walk {10:N0} kcycles | EVENTs lost {11} resent {12}" -f `
             $n, ($fps | Measure-Object -Average).Average, (Median $fps), (Median $bf), ($bf | Measure-Object -Average).Average, ($fs | Measure-Object -Average).Average, ($st | Measure-Object -Average).Average, ($fl | Measure-Object -Average).Average, ($rop | Measure-Object -Average).Average, ($geo | Measure-Object -Average).Average, ($walk | Measure-Object -Average).Average, $lost, $res
     }
     $err = Select-String -Path $q -Pattern 'ERROR' -ErrorAction SilentlyContinue | Select-Object -Last 2

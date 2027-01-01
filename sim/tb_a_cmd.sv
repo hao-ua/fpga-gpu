@@ -30,8 +30,8 @@ module tb_a_cmd;
     wire [95:0] g_param_data, g_ac_const, g_st_vp; wire [3:0] g_ad_idx, g_ac_idx; wire g_ad_en, g_ad_norm, g_st_cw, g_st_z0, g_dr_indexed, g_dr_u8;
     wire [2:0] g_ad_size, g_ad_type, g_dr_mode; wire [31:0] g_dr_first, g_dr_count; wire [1:0] g_st_cull; wire [6:0] g_st_lw; wire [12:0] g_st_did;
     wire [47:0] g_st_z, g_st_sc; wire [95:0] g_st_gb; wire [31:0] c_vis; wire [3:0] g_st_zc;
-    wire g_draw_ok, g_copy_busy;
-    fb_dispatch_a #(.B_WAIT(200)) disp (.clk, .rst, .q_valid, .q_data, .q_ready, .g_render_done(1'b0), .g_render(), .g_rbusy(1'b0), .g_fb_ok(1'b1), .g_draw_ok, .g_copy_busy,
+    wire g_draw_ok, g_copy_busy, g_fin, g_mem_ok;
+    fb_dispatch_a #(.B_WAIT(200)) disp (.clk, .rst, .q_valid, .q_data, .q_ready, .g_render_done(1'b0), .g_render(), .g_rbusy(1'b0), .g_rwalk(1'b0), .g_fb_ok(1'b1), .g_draw_ok, .g_copy_busy,
         .g_ad_type, .g_ad_norm, .g_st_z, .g_st_gb, .g_st_sc, .g_st_zc,
         .x_cmd_valid(x_cv), .x_op, .x_addr, .x_len, .x_seed, .x_flags, .x_cmd_ready(1'b1), .x_busy(1'b0),
         .x_wd_valid(x_wdv), .x_wd_data(x_wdd), .x_wd_ready(1'b1), .x_rd_valid(1'b0), .x_rd_data(32'd0), .x_rd_ready(x_rdr),
@@ -40,7 +40,7 @@ module tb_a_cmd;
         .rd_req, .rd_len, .rd_valid, .rd_data(rd_data32), .rd_ready(1'b1), .rd_done,
         .link_ok(1'b0), .sync_go(1'b0), .f_valid, .f_data, .f_len, .f_last, .f_ready(1'b1),
         .c_cmds, .c_errs, .last_err, .last_err_seq, .mt_last_errors(mt_last), .c_fwd,
-        .g_busy, .g_frame_done, .g_ld_done, .g_frame, .g_ld_start, .g_param_we, .g_ad_we, .g_ac_we, .g_st_we, .g_dr_start,
+        .g_busy, .g_fin, .g_mem_ok, .g_frame_done, .g_ld_done, .g_frame, .g_ld_start, .g_param_we, .g_ad_we, .g_ac_we, .g_st_we, .g_dr_start,
         .g_ld_addr, .g_ad_base, .g_dr_idx_base, .g_ld_len, .g_st_w, .g_st_h, .g_param_idx, .g_st_fsmask, .g_param_data, .g_ac_const, .g_st_vp,
         .g_ad_idx, .g_ac_idx, .g_ad_en, .g_st_cw, .g_st_z0, .g_dr_indexed, .g_dr_u8, .g_ad_size, .g_dr_mode, .g_ad_stride, .g_ad_off, .g_dr_first, .g_dr_count,
         .g_st_cull, .g_st_lw, .g_st_did);
@@ -54,12 +54,12 @@ module tb_a_cmd;
     end
     always @(posedge clk) if (ev_valid && ev_i == 3 && ev_w[2] == {24'h0, EV_FENCE} && ev_data == 32'h5EED) fence_seen <= fence_seen + 1;
     always @(posedge clk) if (ev_valid && ev_i == 2 && ev_data == {24'h0, EV_ERROR}) errors_ev <= errors_ev + 1;
-    // the geometry stage on mem_arb (2 read, 2 write ports) and the MIG model
-    wire [2:0] r_en, r_rdy, r_valid; wire [1:0] w_req, w_en, w_wren, w_wend, w_rdy, w_wdf_rdy; wire [86:0] r_addr; wire [57:0] w_addr; wire [255:0] rd_data;
-    wire [511:0] w_data; wire [63:0] w_mask;
+    // the geometry stage on mem_arb (3 read ports, 1 write port) and the MIG model
+    wire [2:0] r_en, r_rdy, r_valid; wire w_req, w_en, w_wren, w_wend, w_rdy, w_wdf_rdy; wire [86:0] r_addr; wire [28:0] w_addr; wire [255:0] rd_data;
+    wire [255:0] w_data; wire [31:0] w_mask;
     wire app_en, app_wdf_wren, app_wdf_end, app_rdy, app_wdf_rdy, app_rd_valid; wire [2:0] app_cmd; wire [28:0] app_addr;
     wire [255:0] app_wdf_data, app_rd_data; wire [31:0] app_wdf_mask; int mig_errors; longint n_wr, n_rd;
-    mem_arb #(.NR(3), .NW(2), .RO_AW(5), .RO_RESERVE(4), .MUST_RUN(3'b000)) arb (.clk, .rst,
+    mem_arb #(.NR(3), .NW(1), .RO_AW(5), .RO_RESERVE(4), .MUST_RUN(3'b000)) arb (.clk, .rst,
         .r_en, .r_addr, .r_rdy, .r_valid, .rd_data, .w_req, .w_en, .w_addr, .w_data, .w_mask, .w_wren, .w_wend, .w_rdy, .w_wdf_rdy,
         .app_en, .app_cmd, .app_addr, .app_wdf_data, .app_wdf_mask, .app_wdf_wren, .app_wdf_end,
         .app_rdy, .app_wdf_rdy, .app_rd_data_valid(app_rd_valid), .app_rd_data);
@@ -72,7 +72,7 @@ module tb_a_cmd;
         .g_ad_we, .g_ad_idx, .g_ad_en, .g_ad_type, .g_ad_norm, .g_ad_base, .g_ad_size, .g_ad_stride, .g_ad_off, .g_ac_we, .g_ac_idx, .g_ac_const,
         .g_st_we, .g_st_vp, .g_st_z, .g_st_gb, .g_st_sc, .g_st_cull, .g_st_cw, .g_st_z0, .g_st_lw, .g_st_fsmask, .g_st_w, .g_st_h, .g_st_did, .c_vis, .g_st_zc,
         .g_dr_start, .g_dr_mode, .g_dr_indexed, .g_dr_u8, .g_dr_idx_base, .g_dr_first, .g_dr_count, .g_render(1'b0), .g_render_done(), .g_abort(1'b0), .g_abort_soft(1'b0),
-        .g_busy, .err_stack, .rec_ovf(), .bin_ovf(), .tri_count, .c_quads(),
+        .g_busy, .g_fin, .g_mem_ok, .err_stack, .rec_ovf(), .bin_ovf(), .tri_count, .c_quads(),
         .r_en, .r_addr, .r_rdy, .r_valid, .rd_data, .w_req, .w_en, .w_addr, .w_data, .w_mask, .w_wren, .w_wend, .w_rdy, .w_wdf_rdy,
         .rs_valid(), .rs_data(), .rs_ready(1'b1));
 
@@ -121,11 +121,11 @@ module tb_a_cmd;
         repeat (8) @(posedge clk);
         if (fence_seen == fb) begin
             err++;
-            $display("  no FENCE event after %0d cycles (dispatcher st %0d, g_busy %b, commands %0d, errors %0d, last %h)", cyc, disp.st, g_busy, c_cmds, c_errs, last_err);
+            $display("  no FENCE event after %0d cycles (dispatcher st %0d, g_busy %b, commands %0d, errors %0d, last %h)", cyc, disp.u_seq.st, g_busy, c_cmds, c_errs, last_err);
             $display("  feed st %0d i %0d cl %0d cs %0d r_en %b ref_valid %b in_ready %b | asm st %0d consumed %0d fifo %0d | core idle %b out_valid %b | setup st %0d busy %b | binner busy %b | loader st %0d | dr_busy %b",
-                     u_geom.u_vtx.u_feed.ist, u_geom.u_vtx.u_feed.i, u_geom.u_vtx.u_feed.cl, u_geom.u_vtx.u_feed.cs, u_geom.u_vtx.u_feed.r_en,
+                     u_geom.u_vtx.u_feed.u_iss.ist, u_geom.u_vtx.u_feed.u_iss.i, u_geom.u_vtx.u_feed.cl, u_geom.u_vtx.u_feed.cs, u_geom.u_vtx.u_feed.r_en,
                      u_geom.u_vtx.u_feed.ref_valid, u_geom.u_vtx.in_ready, u_geom.u_vtx.u_asm.st, u_geom.u_vtx.u_asm.consumed, u_geom.u_vtx.u_asm.f_cnt,
-                     u_geom.u_vtx.u_core.idle, u_geom.u_vtx.u_core.out_valid, u_geom.u_set.st, u_geom.s_busy, u_geom.b_busy, u_geom.ld_st, u_geom.dr_busy);
+                     u_geom.u_vtx.u_core.idle, u_geom.u_vtx.u_core.out_valid, u_geom.u_set.u_front.st, u_geom.s_busy, u_geom.b_busy, u_geom.u_ld.ld_st, u_geom.dr_busy);
         end
         if (errors_ev != 0 || c_errs != 0) begin err++; $display("  %0d error events (dispatcher errors %0d, last %h seq %0d)", errors_ev, c_errs, last_err, last_err_seq); end
         if (npush != nexp) begin err++; $display("  seed %s: %0d pushes, expected %0d", seed, npush, nexp); end

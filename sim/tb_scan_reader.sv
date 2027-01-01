@@ -86,7 +86,7 @@ module tb_scan_reader;
     wire px_rst;
     rst_sync #(.STAGES(4)) u_pr (.clk(pix), .arst(~run), .rst(px_rst));
     wire        rd_en, rd_avail; wire [10:0] rd_idx; wire [31:0] rd_px; reg rd_line_done = 0, rd_frame_sync = 0;
-    display_line_buffer #(.N_LINES(16), .MAX_BURSTS_PER_LINE(160), .MAX_PIXELS_PER_LINE(1280)) u_lb (
+    display_line_buffer #(.N_LINES(6),.MAX_BURSTS_PER_LINE(160), .MAX_PIXELS_PER_LINE(1280)) u_lb (
         .wr_clk(clk), .wr_rst(rst), .wr_burst_en(lb_en), .wr_burst_idx(lb_idx), .wr_burst_data(lb_data),
         .wr_line_done(lb_done), .wr_frame_sync(lb_fs), .wr_buf_avail(lb_avail),
         .rd_clk(pix), .rd_rst(px_rst), .rd_pixel_en(rd_en), .rd_pixel_idx(rd_idx), .rd_pixel(rd_px),

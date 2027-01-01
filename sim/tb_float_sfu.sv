@@ -25,7 +25,53 @@ module tb_float_sfu;
         .LOG2_MEM("tools/gen/fp24_log2_lut.mem"), .EXP2_MEM("tools/gen/fp24_exp2_lut.mem"))
       u24(.clk,.rst,.in_valid(v24),.op(op24),.x(x24),.out_valid(vv24),.result(r24));
 
-    integer fd, code, n, err, worst, total_err = 0, total_n = 0;
+    // two units on one shared table set (EXT_TAB with sfu_tab2), each beside a unit with tables of its own that gets the
+    // same operands: random operands on both ports every cycle, the results equal in every cycle
+    reg [23:0] xs [0:1]; reg [2:0] ops [0:1]; reg [1:0] vs = 2'b00;
+    wire [23:0] rs [0:1], ro [0:1]; wire [1:0] vvs, vvo;
+    wire [3*11-1+2*12-1:0] ta [0:1]; wire [4*24+2*18-1:0] tq [0:1];
+    sfu_tab2 #(.MAN_W(16), .K(12), .KLOG(11), .RCP_MEM("tools/gen/fp24_rcp_seed.mem"), .RSQRT_MEM("tools/gen/fp24_rsqrt_seed.mem"),
+        .LOG2_MEM("tools/gen/fp24_log2_lut.mem"), .EXP2_MEM("tools/gen/fp24_exp2_lut.mem"))
+      u_tab(.clk, .a0(ta[0]), .a1(ta[1]), .q0(tq[0]), .q1(tq[1]));
+    genvar gu;
+    generate for (gu = 0; gu < 2; gu = gu + 1) begin : PR
+        float_sfu #(.EXP_W(7),.MAN_W(16),.K(12),.KLOG(11),.SPLIT1B(SP),.SPLIT6(SP),.EXT_TAB(1'b1))
+          u_s(.clk,.rst,.in_valid(vs[gu]),.op(ops[gu]),.x(xs[gu]),.out_valid(vvs[gu]),.result(rs[gu]),.tab_a(ta[gu]),.tab_q(tq[gu]));
+        float_sfu #(.EXP_W(7),.MAN_W(16),.K(12),.KLOG(11),.SPLIT1B(SP),.SPLIT6(SP),
+            .RCP_MEM("tools/gen/fp24_rcp_seed.mem"), .RSQRT_MEM("tools/gen/fp24_rsqrt_seed.mem"),
+            .LOG2_MEM("tools/gen/fp24_log2_lut.mem"), .EXP2_MEM("tools/gen/fp24_exp2_lut.mem"))
+          u_o(.clk,.rst,.in_valid(vs[gu]),.op(ops[gu]),.x(xs[gu]),.out_valid(vvo[gu]),.result(ro[gu]));
+    end endgenerate
+    integer total_err = 0, total_n = 0;
+    integer ns = 0, es = 0;
+    always @(posedge clk) if (!rst)
+        for (int p = 0; p < 2; p++) begin
+            if (vvs[p] !== vvo[p]) es = es + 1;
+            else if (vvo[p]) begin
+                ns = ns + 1;
+                if (rs[p] !== ro[p]) begin es = es + 1; if (es < 8) $display("    port %0d: shared tables %h, own %h", p, rs[p], ro[p]); end
+            end
+        end
+    // an operand: any bit pattern, or one with a small exponent (the EXP2 / LOG2 tables' range), the mantissa's top
+    // bits all ones now and then (the tables' last index)
+    function automatic [23:0] rnd_x(input int dummy);
+        rnd_x = 24'($urandom);
+        if ($urandom_range(3) != 0) rnd_x[22:16] = 7'(63 + $urandom_range(12) - 6);
+        if ($urandom_range(15) == 0) rnd_x[15:5] = '1;
+    endfunction
+    task run_pair(input int cycles);
+        begin
+            repeat (cycles) begin
+                for (int p = 0; p < 2; p++) begin xs[p] = rnd_x(0); ops[p] = 3'($urandom_range(3)); vs[p] = ($urandom_range(7) != 0); end
+                @(posedge clk); #1;
+            end
+            vs = 2'b00; repeat (14) @(posedge clk); #1;
+            $display("  shared tables: %0d results on two ports, differences = %0d", ns, es);
+            total_err = total_err + es + (ns == 0); total_n = total_n + ns;
+        end
+    endtask
+
+    integer fd, code, n, err, worst;
     reg [31:0] xb, eb; integer d;
 
     int tol = TOL;                       // per run: TOL (vs ideal maths), 0 for float_ref's bit-exact LOG2-near-1 vectors
@@ -87,6 +133,7 @@ module tb_float_sfu;
         run24(3,"tools/gen/fp24_exp2_vectors.hex");
         tol = 0; run24(2,"tools/gen/fp24_log2near_vectors.hex"); tol = TOL;   // LOG2 near 1.0: bit-exact
         tol = 0; run24(3,"tools/gen/fp24_exp2spec_vectors.hex"); tol = TOL;   // EXP2 at its limits: exact
+        run_pair(300000);                                      // the shared tables against a unit's own
         // SIN / COS: tb_sincos_sfu (sincos_sfu, bit-exact)
         $display("TB DONE: %0d vectors, errors = %0d", total_n, total_err);
         if (total_err == 0) $display("TB_PASS tb_float_sfu"); else $display("TB_FAIL tb_float_sfu");

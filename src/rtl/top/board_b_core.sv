@@ -2,7 +2,7 @@
 // descriptor table, scanout in five video modes through one DRP-reconfigured MMCM, the board link
 // to A with the command processor (SET_MODE, PRESENT, FENCE, CREATE_IMAGE, DESTROY, WRITE_IMAGE,
 // MEM_WRITE / MEM_READ / MEMTEST), and the bring-up harness (test images, KEY1 / JTAG USER2). Everything except
-// the MIG/clock wrapper, so benches can attach a MIG model. clk_sys = MIG ui_clk (100 MHz).
+// the MIG/clock wrapper, so benches can attach a MIG model. clk_sys = MIG ui_clk.
 //   mem_arb ports: R0 scanout (MUST_RUN), W0 transfer engine (img_write; R1 reserved for READ / COPY),
 //                         R2/W1 xfer_lin = memory test and debug access (host MEM_*, the harness's image fill)
 //   link_core role B -> link_b_port -> fb_cmd_b -> disp_b / img_table / img_write / xfer_lin; EVENTs, READ_DATA
@@ -57,22 +57,35 @@ module board_b_core
                                                      // (b_render FS_WRLATE: 1 the 1-cycle path, 2 the compares too, 0 off)
     parameter bit    B3D_XSFU       = 1'b1,          // SQRT, RCPM (a divide), RSQM: the SFU's result times an operand in one micro-op
     parameter bit    B3D_XCLAMP     = 1'b0,          // CLAMP in one micro-op: OFF for its cost —
-                                                     // +1 664 LUT (float_cmp3 on 16 lanes) for one micro-op per clamp(), under 2 % on
-                                                     // a ray-marching shader. In the RTL and the benches, behind this.
+                                                     // ≈ 1.7 k LUT (float_cmp3 on 16 lanes) for one micro-op per clamp().
+                                                     // In the RTL and the benches, behind this.
     parameter int    B3D_NWARP      = 8,             // fragment-core warps in flight (b_render FS_NWARP; 8 instead of 4 costs
-                                                     // about 7.5 k LUT out of context)
+                                                     // about 7.5 k LUT)
     // slice-room knobs: the TMU's F2 at one pixel per cycle (B3D_F2_DUAL 0: −0.6 k LUT, the texture round trip 35 → 37
     // cycles) and the texture cache's prefetch off (B3D_TC_PF 0: ≈ −0.3 k LUT; the 64 KB capacity gives most of the miss
     // reduction). Both are bit-exact in the benches (tb_tmu24 TB_F2SINGLE / TB_TC_NOPF, the frames with TB_TC_NOPF);
     // set them to 1 when B has room.
     parameter bit    B3D_F2_DUAL    = 1'b0,
     parameter bit    B3D_TC_PF      = 1'b0,
+    parameter int    B3D_TMU_NB     = 1,             // the TMU's back halves (b_render TMU_NB): 2 = a pipeline per texture-result
+                                                     // writer of the fragment core, two tap jobs per cycle; the burst buffers
+                                                     // then sit in LUT RAM (−16 RAMB36, +1 RAMB18)
     parameter int    B3D_NTS        = 16,            // fragment-core triangle slots (b_render NTS)
     // TEX_SKIP: uncovered pixels of a quad unsampled where the program allows; TEX_W2: two texture-result writers in the
     // fragment core; FS_PRE: the program fetch ahead of the launch, off — b_render FS_PRE 0 folds its logic away
     parameter bit    B3D_TEX_SKIP   = 1'b1,
     parameter bit    B3D_TEX_W2     = 1'b1,
-    parameter bit    B3D_FS_PRE     = 1'b0
+    parameter bit    B3D_FS_PRE     = 1'b0,
+    // the fragment core's attached parts: its lanes (4, 8, 16 or 32 = that many four-lane modules x 4; a warp is
+    // B3D_NL / 4 quads) and its quarter-rate units per kind (-1 = one per lane module; fewer = that kind's operations
+    // take longer; 0 = none, where the compilers lower the kind — STATUS flags bit 31: no SIN / COS, bit 30: no integer
+    // divider). b_render FS_NL, FS_NSFU, FS_NSC, FS_NCVT, FS_NINT, FS_INT_DIV
+    parameter int    B3D_NL         = 16,
+    parameter int    B3D_NSFU       = -1,
+    parameter int    B3D_NSC        = -1,
+    parameter int    B3D_NCVT       = -1,
+    parameter int    B3D_NINT       = -1,
+    parameter bit    B3D_INT_DIV    = 1'b1
 )(
     input  wire         clk_sys, rst_sys, calib_done,
     input  wire         clk200,                  // 200 MHz (BUFG) for the video and link MMCMs
@@ -98,16 +111,13 @@ module board_b_core
     output wire [B_STATUS_WORDS*32-1:0] status_vec
 );
     import fb_pkg::*;
-    localparam [31:0] B_STATUS_LAYOUT = 32'hB000_0004;   // 4: the JTAG frame carries 24 more words, 24-47 = b_render's hwprof (the link STATUS and status_vec are unchanged)
-                                                         // (layout 3: words 18-21 = the texture unit's counters when BRINGUP is off
-    // Resets, registered twice: the MIG's reset register sits beside the DDR banks while the users are spread over the
-    // whole die (up to 9.5 ns of routing); the second stage may be replicated (max_fanout).
-    reg rst_s1 = 1'b1; (* max_fanout = 12 *) reg rst_d1 = 1'b1;   // replicated towards rst_ddr's replicas (see board_a_core)
-    (* max_fanout = 40 *) reg rst_s = 1'b1, rst_ddr = 1'b1;
-    always @(posedge clk_sys) begin
-        rst_s1 <= rst_sys; rst_d1 <= rst_sys | ~calib_done;
-        rst_s  <= rst_s1;  rst_ddr <= rst_d1;
-    end
+    // ---------------- resets: rst_s the system reset, rst_ddr the same held until the DDR calibration completes;
+    //                  rst_s1 / rst_d1 one clock ahead of them, for a part's own reset register. u_rst's
+    //                  second-stage registers are replicated by fanout
+    //                  ----------------
+    wire rst_s1, rst_d1, rst_s, rst_ddr;
+    bbc_rst u_rst (.clk_sys(clk_sys), .rst_sys(rst_sys), .calib_done(calib_done),
+        .rst_s1(rst_s1), .rst_d1(rst_d1), .rst_s(rst_s), .rst_ddr(rst_ddr));
 
     // ---------------- memory arbiter ----------------
     // 3D (b_render): R3 band load, R4 TMU, R5 buckets / programs; W3 band flush (B keeps no triangle records: board A
@@ -170,18 +180,31 @@ module board_b_core
     wire        h_set_mode, h_pres_valid, h_pres_565, h_pres_origin, h_pres_now;
     wire [2:0]  h_set_mode_id;
     wire [29:0] h_pres_base; wire [15:0] h_pres_pitch; wire [12:0] h_pres_w, h_pres_h; wire [31:0] h_pres_tag;
-    // the harness starts nothing while the command processor is busy, so the two never request together
-    wire        d_cp = c_pres_valid;
+    // the display's controls: the command processor's, else the harness's
+    wire        d_set_mode, d_pres_valid, d_pres_origin, d_pres_now, h_mode_busy;
+    wire [2:0]  d_set_mode_id; wire [1:0] d_pres_fmt; wire [29:0] d_pres_base; wire [15:0] d_pres_pitch;
+    wire [12:0] d_pres_w, d_pres_h; wire [31:0] d_pres_tag;
+    bbc_dmux u_dmux (
+        .c_set_mode(c_set_mode), .c_pres_valid(c_pres_valid), .c_pres_origin(c_pres_origin), .c_pres_now(c_pres_now),
+        .cp_busy(cp_busy), .c_set_mode_id(c_set_mode_id), .c_pres_fmt(c_pres_fmt), .c_pres_base(c_pres_base),
+        .c_pres_pitch(c_pres_pitch), .c_pres_w(c_pres_w), .c_pres_h(c_pres_h), .c_pres_tag(c_pres_tag),
+        .h_set_mode(h_set_mode), .h_pres_valid(h_pres_valid), .h_pres_565(h_pres_565), .h_pres_origin(h_pres_origin),
+        .h_pres_now(h_pres_now), .h_set_mode_id(h_set_mode_id), .h_pres_base(h_pres_base), .h_pres_pitch(h_pres_pitch),
+        .h_pres_w(h_pres_w), .h_pres_h(h_pres_h), .h_pres_tag(h_pres_tag),
+        .mode_busy(mode_busy),
+        .set_mode(d_set_mode), .pres_valid(d_pres_valid), .pres_origin(d_pres_origin), .pres_now(d_pres_now),
+        .h_mode_busy(h_mode_busy), .set_mode_id(d_set_mode_id), .pres_fmt(d_pres_fmt), .pres_base(d_pres_base),
+        .pres_pitch(d_pres_pitch), .pres_w(d_pres_w), .pres_h(d_pres_h), .pres_tag(d_pres_tag));
     disp_b #(.DEFAULT_MODE(DEFAULT_MODE), .SIM_MODE4(SIM_MODE4), .LOCK_TIMEOUT(LOCK_TIMEOUT), .MS_CYCLES(MS_CYCLES)) u_disp (
         .clk(clk_sys), .rst(rst_ddr), .clkin200(clk200),
-        .set_mode(c_set_mode | h_set_mode), .set_mode_id(c_set_mode ? c_set_mode_id : h_set_mode_id),
+        .set_mode(d_set_mode), .set_mode_id(d_set_mode_id),
         .mode_busy(mode_busy), .mode_done(mode_done),
         .mode_ok(mode_ok), .cur_mode(cur_mode), .video_on(video_on), .mmcm_locked(mmcm_locked),
-        .pres_valid(c_pres_valid | h_pres_valid), .pres_base(d_cp ? c_pres_base : h_pres_base),
-        .pres_pitch(d_cp ? c_pres_pitch : h_pres_pitch), .pres_w(d_cp ? c_pres_w : h_pres_w),
-        .pres_h(d_cp ? c_pres_h : h_pres_h), .pres_fmt(d_cp ? c_pres_fmt : {1'b0, h_pres_565}),
-        .pres_origin(d_cp ? c_pres_origin : h_pres_origin), .pres_now(d_cp ? c_pres_now : h_pres_now),
-        .pres_tag(d_cp ? c_pres_tag : h_pres_tag),
+        .pres_valid(d_pres_valid), .pres_base(d_pres_base),
+        .pres_pitch(d_pres_pitch), .pres_w(d_pres_w),
+        .pres_h(d_pres_h), .pres_fmt(d_pres_fmt),
+        .pres_origin(d_pres_origin), .pres_now(d_pres_now),
+        .pres_tag(d_pres_tag),
         .pres_done(pres_done), .cur_valid(cur_valid), .cur_tag(cur_tag), .pres_dropped(pres_dropped),
         .pm_we(pm_we), .pm_idx(pm_idx), .pm_data(pm_data), .pal_pub(pal_pub), .pal_busy(pal_busy),
         .cr_cmd(cr_cmd), .cr_op(cr_op), .cr_mode(cr_mode), .cr_take(cr_take), .cr_setpos(cr_setpos),
@@ -196,8 +219,13 @@ module board_b_core
     // ---------------- image descriptor table (write port: command processor or harness) ----------------
     wire        it_rvalid, it_rvalid2; wire [9:0] it_ridx, it_ridx2; img_desc_t it_rdesc, it_rdesc2;
     wire        h_it_we, c_it_we, c_it_wvalid; wire [9:0] h_it_widx, c_it_widx; img_desc_t h_it_wdesc, c_it_wdesc;
-    img_table u_it (.clk(clk_sys), .rst(rst_ddr), .we(h_it_we | c_it_we), .widx(c_it_we ? c_it_widx : h_it_widx),
-        .wvalid(c_it_we ? c_it_wvalid : 1'b1), .wdesc(c_it_we ? c_it_wdesc : h_it_wdesc),
+    wire        it_we, it_wvalid; wire [9:0] it_widx; img_desc_t it_wdesc;
+    bbc_imux #(.DW($bits(img_desc_t))) u_imux (
+        .h_it_we(h_it_we), .c_it_we(c_it_we), .c_it_wvalid(c_it_wvalid), .h_it_widx(h_it_widx), .c_it_widx(c_it_widx),
+        .h_it_wdesc(h_it_wdesc), .c_it_wdesc(c_it_wdesc),
+        .it_we(it_we), .it_wvalid(it_wvalid), .it_widx(it_widx), .it_wdesc(it_wdesc));
+    img_table u_it (.clk(clk_sys), .rst(rst_ddr), .we(it_we), .widx(it_widx),
+        .wvalid(it_wvalid), .wdesc(it_wdesc),
         .ridx(it_ridx), .rvalid(it_rvalid), .rdesc(it_rdesc), .ridx2(it_ridx2), .rvalid2(it_rvalid2), .rdesc2(it_rdesc2));
 
     // ---------------- memory test / debug engine (R2 / W1): command processor (x_own) or harness ----------------
@@ -206,15 +234,13 @@ module board_b_core
     wire        h_x_cv, h_x_wdv; wire [1:0] h_x_op, h_x_flags; wire [29:0] h_x_addr, h_x_len; wire [31:0] h_x_seed, h_x_wdd;
     wire        c_x_own, c_x_cv, c_x_wdv, c_x_rdr; wire [1:0] c_x_op, c_x_flags; wire [29:0] c_x_addr, c_x_len;
     wire [31:0] c_x_seed, c_x_wdd;
-    assign x_cv    = c_x_own ? c_x_cv    : h_x_cv;
-    assign x_op    = c_x_own ? c_x_op    : h_x_op;
-    assign x_addr  = c_x_own ? c_x_addr  : h_x_addr;
-    assign x_len   = c_x_own ? c_x_len   : h_x_len;
-    assign x_seed  = c_x_own ? c_x_seed  : h_x_seed;
-    assign x_flags = c_x_own ? c_x_flags : h_x_flags;
-    assign x_wdv   = c_x_own ? c_x_wdv   : h_x_wdv;
-    assign x_wdd   = c_x_own ? c_x_wdd   : h_x_wdd;
-    assign x_rdr   = c_x_own ? c_x_rdr   : 1'b1;
+    bbc_xmux u_xmux (
+        .c_x_own(c_x_own), .c_x_cv(c_x_cv), .c_x_wdv(c_x_wdv), .c_x_rdr(c_x_rdr), .c_x_op(c_x_op), .c_x_flags(c_x_flags),
+        .c_x_addr(c_x_addr), .c_x_len(c_x_len), .c_x_seed(c_x_seed), .c_x_wdd(c_x_wdd),
+        .h_x_cv(h_x_cv), .h_x_wdv(h_x_wdv), .h_x_op(h_x_op), .h_x_flags(h_x_flags), .h_x_addr(h_x_addr), .h_x_len(h_x_len),
+        .h_x_seed(h_x_seed), .h_x_wdd(h_x_wdd),
+        .x_cv(x_cv), .x_wdv(x_wdv), .x_rdr(x_rdr), .x_op(x_op), .x_flags(x_flags), .x_addr(x_addr), .x_len(x_len),
+        .x_seed(x_seed), .x_wdd(x_wdd));
     xfer_lin #(.MT_PIPE(1'b1)) u_xfer (     // the pipelined memtest count (timing)
         .clk(clk_sys), .rst(rst_ddr), .cmd_valid(x_cv), .cmd_op(x_op), .cmd_addr(x_addr), .cmd_len(x_len),
         .cmd_seed(x_seed), .cmd_flags(x_flags), .cmd_ready(x_crdy), .busy(x_busy),
@@ -237,8 +263,9 @@ module board_b_core
     wire [24*32-1:0] rd_prof;                           // the render engine's cumulative profile counters (b_render hwprof): JTAG words 24-47
     // FS_TEXQ stays b_render's default (no override here: with 2 live TEXes multi-texture shaders run about 8 cycles per
     // quad per sample)
-    b_render #(.NLINES(B3D_NLINES), .MAXW(B3D_MAXW), .CELLS(B3D_CELLS), .NTS(B3D_NTS), .FS_NWARP(B3D_NWARP), .VOL3D(VOL3D), .F2_DUAL(B3D_F2_DUAL), .TC_PF(B3D_TC_PF),
-               .TEX_SKIP(B3D_TEX_SKIP), .TEX_W2(B3D_TEX_W2), .FS_PRE(B3D_FS_PRE), .FS_XSFU(B3D_XSFU), .FS_XCLAMP(B3D_XCLAMP), .FS_QRINF(B3D_QRINF), .FS_ADD3(B3D_ADD3), .FS_QRSHORT(B3D_QRSHORT), .FS_WRLATE(B3D_WRLATE)) u_render (.clk(clk_sys), .rst(rst_ddr),
+    b_render #(.NLINES(B3D_NLINES), .MAXW(B3D_MAXW), .CELLS(B3D_CELLS), .NTS(B3D_NTS), .FS_NWARP(B3D_NWARP), .VOL3D(VOL3D), .F2_DUAL(B3D_F2_DUAL), .TC_PF(B3D_TC_PF), .TMU_NB(B3D_TMU_NB),
+               .TEX_SKIP(B3D_TEX_SKIP), .TEX_W2(B3D_TEX_W2), .FS_PRE(B3D_FS_PRE), .FS_XSFU(B3D_XSFU), .FS_XCLAMP(B3D_XCLAMP), .FS_QRINF(B3D_QRINF), .FS_ADD3(B3D_ADD3), .FS_QRSHORT(B3D_QRSHORT), .FS_WRLATE(B3D_WRLATE),
+               .FS_NL(B3D_NL), .FS_NSFU(B3D_NSFU), .FS_NSC(B3D_NSC), .FS_NCVT(B3D_NCVT), .FS_NINT(B3D_NINT), .FS_INT_DIV(B3D_INT_DIV)) u_render (.clk(clk_sys), .rst(rst_ddr),
         .rs_valid, .rs_valid2, .rs_data, .rs_data2, .rs_ready, .rs_take2, .go(rd_go), .discard(rd_discard), .abort(rs_abort), .rt_base(rd_rt_base), .rt_bpl(rd_rt_bpl), .rt_width(rd_rt_width),
         .rt_height(rd_rt_height), .rt_fmt(rd_rt_fmt), .depth16(rd_depth16), .ds_en(rd_ds_en), .ds_base(rd_ds_base), .ds_bpl(rd_ds_bpl),
         .clear_c16(rd_cc16), .clear_dither(rd_cdither), .clear_color_en(rd_cen), .clear_sc_en(rd_csc),
@@ -265,7 +292,7 @@ module board_b_core
     wire [7:0]  l_eye, l_phase, l_train_cnt;
     wire [31:0] l_xoff, l_tx_pkts, l_rx_words, l_rx_pkts, l_par, l_crc, l_seq, l_frm, l_drops, l_parmap, l_retx, l_disc;
     wire [8*32-1:0] l_diag;
-    reg  [31:0] linkctl;
+    wire [31:0] linkctl;
     link_core #(.ROLE("B"), .LINK_MHZ(LINK_MHZ), .MMCM_RST_CYCLES(LINK_MMCM_RST), .GUARD_CYCLES(LINK_GUARD),
                 .IDLE_TIMEOUT(LINK_IDLE_TO), .TRAIN_WORDS(LINK_TRAIN_WORDS), .RETRY_CYCLES(LINK_RETRY),
                 .RELOCK_CYCLES(LINK_RELOCK), .RETRAIN_WINDOW(LINK_RWIN), .SIM_SHIFTER(LINK_SIM_SHIFTER)) u_link (
@@ -346,12 +373,11 @@ module board_b_core
     end else begin : g_nojctl
         assign j_cv = 1'b0; assign j_cmd = '0;
     end endgenerate
-    wire        h_cv  = j_cv | dbg_cmd_valid;
-    wire [63:0] h_cmd = j_cv ? j_cmd : dbg_cmd;
-    // op 0x06 LINKCTL [31:0] is executed here (b_bringup ignores it): b0 = fill words on B's transmit lane
-    always @(posedge clk_sys)
-        if (rst_s) linkctl <= LINKCTL_DEFAULT;
-        else if (h_cv && h_cmd[63:56] == 8'h06) linkctl <= h_cmd[31:0];
+    // the debug command (JTAG, else the bench port) and the one executed in u_cmd: op 0x06 LINKCTL
+    wire        h_cv; wire [63:0] h_cmd;
+    bbc_cmd #(.LINKCTL_DEFAULT(LINKCTL_DEFAULT)) u_cmd (.clk_sys(clk_sys), .rst_pre(rst_s1),
+        .j_cv(j_cv), .dbg_cmd_valid(dbg_cmd_valid), .j_cmd(j_cmd), .dbg_cmd(dbg_cmd),
+        .h_cv(h_cv), .h_cmd(h_cmd), .linkctl(linkctl));
 
     // ---------------- bring-up harness (BRINGUP; without it the screen stays black until the first PRESENT, KEY1 does
     // nothing, the JTAG USER2 commands other than LINKCTL are ignored, status words 13-17 hold the render counters and
@@ -376,7 +402,7 @@ module board_b_core
         .x_cmd_valid(h_x_cv), .x_op(h_x_op), .x_addr(h_x_addr), .x_len(h_x_len), .x_seed(h_x_seed), .x_flags(h_x_flags),
         .x_cmd_ready(x_crdy), .x_wd_valid(h_x_wdv), .x_wd_data(h_x_wdd), .x_wd_ready(x_wdr),
         .x_mt_done(x_mtd), .x_mt_errors(x_mterr), .x_mt_first_bad(x_mtbad),
-        .set_mode(h_set_mode), .set_mode_id(h_set_mode_id), .mode_busy(mode_busy | cp_busy), .mode_done(mode_done),
+        .set_mode(h_set_mode), .set_mode_id(h_set_mode_id), .mode_busy(h_mode_busy), .mode_done(mode_done),
         .mode_ok(mode_ok), .cur_mode(cur_mode),
         .pres_valid(h_pres_valid), .pres_base(h_pres_base), .pres_pitch(h_pres_pitch), .pres_w(h_pres_w), .pres_h(h_pres_h),
         .pres_565(h_pres_565), .pres_origin(h_pres_origin), .pres_now(h_pres_now), .pres_tag(h_pres_tag),
@@ -385,86 +411,42 @@ module board_b_core
         .st_keys(h_keys), .st_mt_first_bad(h_mt_bad), .st_last_cmd(h_last));
     end endgenerate
 
-    // ---------------- status ----------------
-    reg [31:0] ms_div, uptime_ms, c_pres;
-    reg        lock_fail;
-    always @(posedge clk_sys) begin
-        if (rst_s) begin ms_div <= 0; uptime_ms <= 0; end
-        else if (ms_div == MS_CYCLES - 1) begin ms_div <= 0; uptime_ms <= uptime_ms + 1; end
-        else ms_div <= ms_div + 1;
-        if (rst_ddr) begin c_pres <= 0; lock_fail <= 1'b0; end
-        else begin
-            if (pres_done) c_pres <= c_pres + 1;
-            if (mode_done && !mode_ok) lock_fail <= 1'b1;
-        end
-    end
-    // [25:16] = image table entry on screen (presented tag: harness = index, command processor = handle); [26] 3D render
-    // engine busy, [27] a fragment-program stack violation since reset (3D); [28] the fragment core has SQRT / RCPM / RSQM,
-    // [29] it has CLAMP (constants of the build; 0 on a board B built without them — a program with those opcodes
-    // there issues them as no-ops); [30] / [31] the fragment core lacks the integer divider / SIN / COS (the libraries'
-    // compilers then replace those ops): this core has both, so 0; [13] the band preload follows the next band a BAND item
-    // names (board A may then leave bands out: the libraries set FLUSH flags bit 10 only with it); [14] COPY_IMAGE takes
-    // flags 3..6 (alpha = 255, swizzle, tile, list) and runs one job while the next waits
-    wire [31:0] flags = {2'h0, B3D_XCLAMP, B3D_XSFU, rd_err_stack, rd_busy, cur_tag[9:0], 1'b0, 1'b1, 1'b1, cp_busy, lock_fail, key_down, x_busy, fill_done, cur_valid, cur_mode,
-                         mode_busy, video_on, mmcm_locked, calib_done};
-    wire [31:0] lflags = {l_eye, l_phase, 8'h0, 1'b0, l_guard_fail, l_tx_enabled, l_training, l_far_up, l_trained,
-                          l_lock, 1'b0};
-    wire [31:0] sw [0:B_STATUS_WORDS-1];
-    assign sw[0]  = B_STATUS_LAYOUT;
-    assign sw[1]  = BUILD_ID;
-    assign sw[2]  = uptime_ms;
-    assign sw[3]  = flags;
-    assign sw[4]  = st_frames;
-    assign sw[5]  = st_underruns;
-    assign sw[6]  = st_pix_khz;
-    assign sw[7]  = st_frame_cyc;
-    assign sw[8]  = st_mode_ok;
-    assign sw[9]  = st_mode_err;
-    assign sw[10] = c_pres;
-    assign sw[11] = pres_dropped;
-    assign sw[12] = cur_tag;
-    // words 13..17 without the harness (readable by JTAG during a game, no UDP): the
-    // render engine's cumulative quads launched, rejected late (after quad_setup) and early (ahead of it), triangles, frames
-    assign sw[13] = BRINGUP ? h_cmds : rd_quads;
-    assign sw[14] = BRINGUP ? h_last[63:32] : rd_ezrej;
-    assign sw[15] = BRINGUP ? h_last[31:0] : rd_ezrej1;
-    assign sw[16] = BRINGUP ? h_errs : rd_tris;
-    assign sw[17] = BRINGUP ? h_mt_runs : rd_frames;
-    // 18-21 (layout 3): the texture unit's tap jobs, A-stage stall cycles, cache hits, cache misses —
-    // cumulative, so a watch differences successive samples; the bring-up harness shows its memtest / fill / key words instead
-    assign sw[18] = BRINGUP ? h_mt_errors : rd_tjobs;
-    assign sw[19] = BRINGUP ? {2'b00, h_mt_bad} : rd_tast;
-    assign sw[20] = BRINGUP ? h_fills : rd_thit;
-    assign sw[21] = BRINGUP ? h_keys : rd_tmiss;
-    assign sw[22] = lflags;                          // board link flags (bit 0 unused on B)
-    assign sw[23] = {c_cmd_pkts[15:0], cp_errs};     // {CMD packets received, command errors}
-    genvar gi;
-    generate for (gi = 0; gi < B_STATUS_WORDS; gi = gi + 1) begin : g_vec
-        assign status_vec[gi*32 +: 32] = sw[gi];
-    end endgenerate
-    // link STATUS packet to A (fb_pkg B_LSTAT_WORDS = 32): A shows words 0, 1, 3, packs 2 / 5 and shows 7..31.
-    // Words 12-19 (STATUS layout 4): our receiver's diagnostics (link_rx_diag histogram, last error, parity map),
-    // our RX FIFO's XOFF events, our transmitter's {timeouts, rewinds}, our receiver's {NAKs, discards}, CMD
-    // packets received, words received. Words 20-23 (layout 5): CMD words taken from the command
-    // buffer (credit), {cursor fast-path packets, palette publishes}, {cursor commands, READ / FILL / COPY ops},
-    // READ / FILL / COPY pixels. Words 24-31 (layout 7): the render engine's cycle counters of the
-    // last frame (b_render perf 0..7: frame, flush, band change, draw change, FS busy, band set-up, stream empty, ROP stall).
-    assign lstat = {rd_perf,
-                    xf_pixels, {st_cur_cmds[15:0], xf_ops[15:0]}, {c_cur_pkts[15:0], st_pal_pub[15:0]}, cb_consumed,
-                    l_rx_words, c_cmd_pkts, l_disc, l_retx, l_xoff, l_parmap, l_diag[3*32 +: 32], l_diag[2*32 +: 32],
-                    iw_pixels, cp_images, {l_train_cnt, 7'h0, linkctl[0], l_diag[7*32 +: 16]}, {l_crc[15:0], l_par[15:0]},
-                    {cp_errs, cp_cmds}, c_pres, st_mode_err, st_mode_ok, st_pix_khz, st_underruns, st_frames, flags};
+    // ---------------- status: uptime, display events, the status words (JTAG) and the link STATUS packet's words
+    //                  ----------------
+    wire [31:0] uptime_ms, c_pres; wire lock_fail;
+    bbc_uptime #(.MS_CYCLES(MS_CYCLES)) u_uptime (.clk_sys(clk_sys), .rst_pre(rst_s1), .uptime_ms(uptime_ms));
+    bbc_events u_events (.clk_sys(clk_sys), .rst_pre(rst_d1),
+        .pres_done(pres_done), .mode_done(mode_done), .mode_ok(mode_ok), .c_pres(c_pres), .lock_fail(lock_fail));
+    bbc_status #(.BUILD_ID(BUILD_ID), .BRINGUP(BRINGUP), .B_STATUS_WORDS(B_STATUS_WORDS), .B3D_NSC(B3D_NSC),
+                                              .B3D_NINT(B3D_NINT), .B3D_INT_DIV(B3D_INT_DIV), .B3D_XCLAMP(B3D_XCLAMP),
+                                              .B3D_XSFU(B3D_XSFU)) u_stat (
+        .uptime_ms(uptime_ms), .c_pres(c_pres), .lock_fail(lock_fail), .calib_done(calib_done),
+        .cur_valid(cur_valid), .mode_busy(mode_busy), .video_on(video_on), .mmcm_locked(mmcm_locked), .cur_mode(cur_mode),
+        .cur_tag(cur_tag), .pres_dropped(pres_dropped),
+        .st_frames(st_frames), .st_underruns(st_underruns), .st_pix_khz(st_pix_khz), .st_frame_cyc(st_frame_cyc),
+        .st_mode_ok(st_mode_ok), .st_mode_err(st_mode_err), .st_pal_pub(st_pal_pub), .st_cur_cmds(st_cur_cmds),
+        .cp_busy(cp_busy), .x_busy(x_busy), .cp_cmds(cp_cmds), .cp_errs(cp_errs), .cp_images(cp_images),
+        .iw_pixels(iw_pixels), .xf_ops(xf_ops), .xf_pixels(xf_pixels),
+        .rd_err_stack(rd_err_stack), .rd_busy(rd_busy), .rd_quads(rd_quads), .rd_tris(rd_tris), .rd_ezrej(rd_ezrej),
+        .rd_ezrej1(rd_ezrej1), .rd_frames(rd_frames), .rd_tjobs(rd_tjobs), .rd_tast(rd_tast), .rd_thit(rd_thit),
+        .rd_tmiss(rd_tmiss), .rd_perf(rd_perf),
+        .fill_done(fill_done), .key_down(key_down), .h_cmds(h_cmds), .h_errs(h_errs), .h_fills(h_fills),
+        .h_mt_runs(h_mt_runs), .h_mt_errors(h_mt_errors), .h_keys(h_keys), .h_mt_bad(h_mt_bad), .h_last(h_last),
+        .l_eye(l_eye), .l_phase(l_phase), .l_train_cnt(l_train_cnt), .l_guard_fail(l_guard_fail),
+        .l_tx_enabled(l_tx_enabled), .l_training(l_training), .l_far_up(l_far_up), .l_trained(l_trained), .l_lock(l_lock),
+        .l_xoff(l_xoff), .l_rx_words(l_rx_words), .l_par(l_par), .l_crc(l_crc), .l_parmap(l_parmap), .l_retx(l_retx),
+        .l_disc(l_disc), .l_diag(l_diag), .linkctl(linkctl), .c_cmd_pkts(c_cmd_pkts), .c_cur_pkts(c_cur_pkts),
+        .cb_consumed(cb_consumed),
+        .status_vec(status_vec), .lstat(lstat));
     generate if (JTAG) begin : g_jst
         // JTAG USER1 frame: {seq, status_vec (MSB = word B_STATUS_WORDS-1), seq, A5}, see tools/b_jtag.tcl
         link_status_jtag #(.FW((B_STATUS_WORDS + 24) * 32), .SNAP_CYCLES(1_000_000)) u_jtag (
             .clk(clk_sys), .rst(rst_s), .fields({rd_prof, status_vec}));
     end endgenerate
 
-    // LED0 = DDR calibrated, LED1 = video running and the board link trained (blinks while the
-    // link is not up, steady when both are)
-    reg [24:0] blink = 0;
-    always @(posedge clk_sys) blink <= blink + 25'd1;
-    assign led = {video_on & mmcm_locked & (l_trained & l_far_up | blink[24]), calib_done};
+    // LED0 = DDR calibrated, LED1 = video running and the board link trained (u_led)
+    bbc_led u_led (.clk_sys(clk_sys), .video_on(video_on), .mmcm_locked(mmcm_locked),
+        .l_trained(l_trained), .l_far_up(l_far_up), .calib_done(calib_done), .led(led));
     wire _unused_link = &{1'b0, lclk_locked, l_rx_clk_ok, l_tx_pkts, l_rx_pkts, l_seq, l_frm, l_drops, c_lunk, h_busy,
                          l_diag, st_fast_moves, rd_quads, rd_tris, rd_ezrej, rd_frames, rd_errs, cp_draws, c_rs_pkts};
 endmodule

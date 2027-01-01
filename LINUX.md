@@ -1,13 +1,19 @@
 # Linux driver
 
 The GPU under Linux:
-- **Kernel driver:** a DRM driver, `fpgagpu`, that talks to the boards over Ethernet and shows board B's HDMI output as
-  a KMS display.
+- **Kernel driver:** a DRM driver, `fpgagpu`, that talks to the GPU over Ethernet and shows its HDMI output as a KMS
+  display.
 - **OpenGL:** a Mesa Gallium driver, also `fpgagpu`, that gives OpenGL ES 2.0, OpenGL 2.0, EGL, GLX and GBM through
   Mesa's front ends.
 
-It drives the **two-board** design. On boards A 166 / B 162 dEQP-GLES2 passes 17 275 of its 17 775 cases, with 8
-failures (section 6).
+It drives both designs, and finds out which one answers:
+- the **two-board** design, on which it was developed: on boards A 166 / B 162 dEQP-GLES2 passes 17 275 of its 17 775
+  cases, with 8 failures (section 6);
+- the **one-chip** Kintex-7 design. Its kernel module is tested against a model of the board, not yet on the board
+  itself (section 6).
+
+"Board A" and "board B" below are the two sides of the GPU. On one chip, board A is its geometry side and board B its
+pixel side.
 
 | directory | contents |
 |---|---|
@@ -33,9 +39,10 @@ failures (section 6).
  Mesa: st/mesa → gallium driver fpgagpu (NIR → isa64, state, batches)
                   │ libdrm: ioctls on the render node              │
  ─────────────────┼────────────────────────────────────────────────┼──────────────────────────── kernel
- fpgagpu.ko   GEM buffer objects (host memory, board memory) · SUBMIT · dma_fence / syncobj · KMS pipe
-                  │ one UDP socket to 192.168.1.10:5000 (the protocol of host/fb/fbproto.py)
- board A ── board link ── board B ── HDMI
+ fpgagpu.ko   GEM buffer objects (host memory, board memory) · SUBMIT, fences · KMS pipe
+                  │ one UDP socket to port 5000 of the board (the protocol of host/fb/fbproto.py)
+ two boards:  board A ── board link ── board B ── HDMI
+ one chip:    geometry side ── queues ── pixel side ── HDMI
 ```
 
 The kernel owns the only connection to the boards, and every process goes through it. That also settles the boards'
@@ -47,13 +54,14 @@ loaded it is that sender. The Windows libraries and the `host/fb` tools must not
 ### 3.1 Device and parameters
 - The boards are not on a bus the kernel probes. The module registers a platform device `fpgagpu` at load, and the DRM
   device sits on it: `/dev/dri/card*` (KMS, master) and `/dev/dri/renderD*` (rendering).
-- Module parameters: `ip` (board A's address, 192.168.1.10), `port` (5000) and `min_a_build` (the oldest board A build
-  accepted).
-- `restarted` is a test parameter. Writing 1 or 3 to it makes the module act as if board A, or both boards, had
+- Module parameters: `ip` (board A's or the one-chip board's address, default 192.168.1.10) and `port` (5000). The
+  one-chip board takes 192.168.1.11 when DHCP gives it no lease: load the module with `ip=192.168.1.11`, or with the
+  leased address.
+- `restarted` is a test parameter. Writing 1, 2 or 3 to it makes the module act as if board A, board B or both had
   restarted (section 3.8).
-- At load the module sends HELLO and STATUS requests. It registers the DRM device once both boards answer (STATUS
-  layout, link trained, B alive).
-- Until then it stays loaded, greets board A again every 5 s and logs why. So it can load at boot, before the boards
+- At load the module sends HELLO and a STATUS request. The STATUS says which design it is and where its memory is; then
+  the module registers the DRM device.
+- Without an answer it stays loaded and greets the board again every 5 s. So it can load at boot, before the boards
   are on or the network is up.
 
 ### 3.2 Transport (`fpgagpu_net.c`)
@@ -78,7 +86,14 @@ datagrams can be compared byte by byte with the Python reference.
   started again would send its whole stream a second time.
 
 ### 3.3 Board memory and handles
-- Two heaps with `drm_mm`: board A's [384 MB, 1 GB) and board B's [256 MB, 1 GB), the two boards' map.
+- **Two boards:** two heaps with `drm_mm`, board A's [384 MB, 1 GB) and board B's [256 MB, 1 GB).
+- **One chip** (STATUS flags bit 29): one heap for every object, with the bounds that STATUS words 71 and 72 give.
+  - The two sides do not wait for each other. A write into a vertex buffer waits for the draws before it, but not for the
+    pixel side, which may still be rendering an earlier frame.
+  - So when an object is closed, the kernel keeps its memory until a FENCE sent after its last use has passed. Memory
+    that was on the screen waits two refreshes more.
+  - A BO_CREATE that finds no room waits for the memory on its way back, then tries once more.
+- The first 8 MB of the heap that holds the images are the display's scanout image.
 - Handle tables: board A's 1024 buffers, board B's 1024 buffers and 1024 images. The kernel hands out the 16-bit
   handles, so processes never collide.
 - Every image gets the memory of whole bands, its height rounded up to 8 rows. Board B loads and stores every row of
@@ -87,26 +102,26 @@ datagrams can be compared byte by byte with the Python reference.
 
 ### 3.4 Buffer objects (GEM)
 - **Host-memory BOs** (`drm_gem_shmem`): CPU-visible. Dumb buffers, the fbdev console and upload staging.
-- **Board BOs:** an allocation in one board heap plus a board handle.
+- **Board BOs:** an allocation in a board heap plus a board handle.
   - On board A: a buffer (vertices, indices, programs).
   - On board B: a buffer or an image (textures, render targets, depth-stencil, programs).
   - The CPU cannot map them; their contents move with WRITE_* / READ_* through the kernel.
-- Implicit sync through each BO's `dma_resv`; explicit sync through `drm_syncobj`.
+- A fence is the number of a FENCE message. The kernel keeps each BO's newest one, so a process can wait for a fence or
+  for a BO.
 
 ### 3.5 Userspace interface (`include/uapi/drm/fpgagpu_drm.h`)
 | ioctl | does |
 |---|---|
-| `GET_PARAM` | board builds, STATUS layout, the flags (absent units, extensions), the latest STATUS words |
+| `GET_PARAM` | the build number, the STATUS layout, the flags (one chip, absent units, extensions), the round trip |
 | `GET_STATUS` | a fresh STATUS reply from the boards |
 | `BO_CREATE` | a board BO: heap, size, kind (buffer / image) and the image descriptor (format, size, pitch, levels). Or an alias: another descriptor of an image's bytes, from an offset. |
 | `BO_INFO` | a BO's board handle, address and size |
-| `SUBMIT` | a stream of protocol messages that names BOs by GEM handle. The kernel checks every message's type, sizes and ranges, writes in the board handles and addresses, sends it in order and returns a syncobj signalled by the stream's FENCE. |
-| `WRITE` / `READ` | copy between user memory and a board BO (WRITE_BUFFER / WRITE_IMAGE, READ_BUFFER / READ_IMAGE / MEM_READ) |
-| `WAIT` | wait for a BO to be idle, with a timeout |
+| `SUBMIT` | a stream of protocol messages that names BOs by GEM handle. The kernel checks every message's type and length, and that each board handle in it belongs to a BO on the submission's list. It sends it in order and returns the number of the FENCE it puts after it. Writes into BOs (WRITE_BUFFER, WRITE_IMAGE) go this way too. |
+| `READ` | copy a board BO, or a rectangle of an image, into user memory (READ_BUFFER / READ_IMAGE) |
+| `WAIT` | wait for a fence, or for a BO to be idle, with a timeout |
 | `PASS` | BEGIN / END a render pass. The boards hold one render state (programs, attributes, uniforms, the frame, draw states), and one process holds it at a time. Another process's BEGIN waits, up to its timeout. BEGIN returns `state_lost`: 1 when another process held the boards since, 2 when a board restarted (BO contents gone too). |
 
-Raw MEM_WRITE, MEMTEST, PHY and register messages are refused from userspace. A debugfs file shows the transport's
-counters and the last STATUS.
+Raw MEM_WRITE, MEMTEST, PHY and register messages are refused from userspace.
 
 ### 3.6 Display (KMS)
 - One CRTC, one primary plane, a cursor plane (the board's 64 × 64 cursor), one encoder and one HDMI-A connector,
@@ -115,12 +130,11 @@ counters and the last STATUS.
   SET_MODE and completes on the MODE event.
 - **Formats:** XRGB8888 (stored as RGBA8) and RGB565.
 - **Scanout from a host-memory framebuffer** (dumb buffers, fbdev):
-  - The plane's damage rectangles are uploaded with WRITE_IMAGE into a board-side scanout image, double-buffered, then
-    PRESENTed.
+  - The plane's damaged rectangle is uploaded with WRITE_IMAGE into the scanout image, which the board shows from its
+    next frame on. A PRESENT follows only when the image is new.
   - Gigabit Ethernet moves about 110 MB/s: a whole 800×600 RGBA8 frame (1.9 MB) at about 55 frames a second at best,
     so damage tracking matters. Consoles and desktops mostly update small areas.
-- **Scanout from a board BO** (GL rendering through GBM): PRESENT the BO's image directly, with no copy. The flip
-  completes on the PRESENT event.
+- **Scanout from a board BO** (GL rendering through GBM): PRESENT the BO's image directly, with no copy.
 - **Cursor plane** (ARGB8888, up to 64 × 64): board B's hardware cursor.
   - A new cursor framebuffer sends its shape (CURSOR SHAPE, sequenced, premultiplied) and CURSOR SHOW.
   - A move sends only CURSOR_POS, unsequenced. Board A passes it to board B ahead of every queued command, so the
@@ -128,8 +142,7 @@ counters and the last STATUS.
   - The last position goes once more 50 ms after the last move, in case one was lost.
   - The mode config's minimum framebuffer size is 1 × 1. DRM checks it for every framebuffer, and the 64 × 64 cursor's
     must pass too.
-- **Vblank:** the boards send no vblank interrupt, so vblank is emulated with a 60 Hz hrtimer. Flips complete on the
-  PRESENT event.
+- **Vblank:** the boards send no vblank interrupt. A flip completes as soon as its messages are sent.
 - **fbdev emulation** puts the Linux console on the board's monitor.
 
 ### 3.7 Kernel versions
@@ -149,6 +162,7 @@ kernel being built against (`FG_HAVE_ATOMIC_COMMIT`), so DKMS builds for any ver
 - Board A restarted when its uptime is short of the last one plus the time since, or when the sequence number it
   expects is far behind the module's.
 - Board B restarted when its frame count went back.
+- One chip restarts as a whole: either sign stands for both sides.
 
 **Recovery** starts at once:
 - a new session with board A (the wire's sequence numbers start at 1; the driver's fences go on);
@@ -171,7 +185,7 @@ board A would keep waiting for the rest of that frame and take no other work.
   ```
   sudo dkms add host/linux/kernel
   sudo dkms install fpgagpu/<version>
-  sudo modprobe fpgagpu ip=192.168.1.10
+  sudo modprobe fpgagpu ip=192.168.1.10        # one chip: ip=192.168.1.11, or its leased address
   ```
 - The module is not signed: with Secure Boot on, the kernel refuses it.
 - To load it at boot:
@@ -222,7 +236,7 @@ board A would keep waiting for the rest of that frame and take no other work.
 | program | checks |
 |---|---|
 | `fpgagpu_status` | every `GET_PARAM` and a fresh `GET_STATUS` through the render node |
-| `fpgagpu_selftest` | buffer objects, `SUBMIT`, `WAIT` and `READ` end to end. A board-B image filled and read back pixel by pixel, a board-A buffer written and read back byte-exact. `MEM_WRITE` refused with EPERM, a handle missing from the BO list refused with EACCES. |
+| `fpgagpu_selftest` | buffer objects, `SUBMIT`, `WAIT` and `READ` end to end. A board-B image filled and read back pixel by pixel, a board-A buffer written and read back byte-exact. `MEM_WRITE` refused with EPERM, a handle missing from the BO list refused with EACCES. An image closed while copies still read it, with a buffer made and written at once: the copies must not see the buffer's bytes. |
 | `fg_egl_clear` | an ES 2.0 context on GBM: clears and a texture upload, read back and checked |
 | `fg_egl_draw` | ES 2.0 draws read back and checked: solid and interpolated triangles, a texture, blending, a swizzled R8 texture |
 | `fg_egl_gl` | desktop OpenGL the way Quake 3 engines draw (fixed function, client arrays, two texture units, alpha and depth tests), and the driver's special paths. Each numbered test is described in the Mesa README. |
@@ -233,6 +247,13 @@ board A would keep waiting for the rest of that frame and take no other work.
 The Mesa README says how to build them.
 
 ## 6. Status
+
+**One-chip design:** the kernel module passes its tests against a model of the board's protocol, with the kernel's memory
+and lock checkers on: `fpgagpu_selftest`, a full heap, a lost FENCE event, a board restart, KMS flips, four processes at
+once, unloading and loading again. The Mesa driver needed no functional change for it. Neither has run on the board yet,
+so there are no conformance or speed results for this design.
+
+**Two-board design:**
 
 - **Conformance:** dEQP-GLES2 (VK-GL-CTS) on boards A 166 / B 170, 17 775 cases of info, capability, functional and
   accuracy. It ran on the x11_egl target, with pbuffers through X's fpgagpu device. The surfaceless target finds no
@@ -260,5 +281,6 @@ The Mesa README says how to build them.
   - **Wayland:** not tried. The driver was tested in builds with `-Dplatforms=x11`, which the Mesa README gives for
     systems whose `wayland-scanner` rejects the Wayland protocols Mesa 26.3 takes as a subproject.
   - **Board B restarting alone:** only exercised through the `restarted` parameter. Board A's restart was also tested
-    for real, with a JTAG load while X ran.
-- **Not supported:** the one-board build (its memory map and STATUS flags bit 29).
+    for real, while X ran.
+
+**Not supported:** the one-board build of the `single-board` branch.

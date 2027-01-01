@@ -198,7 +198,11 @@ static int board_up(void)
     g2e_crash_handler();
     g.bd = g2e_connect("ddraw");
     if (!g.bd) return -1;
-    g.heap = g2_heap_create(G2_HEAP_B + 0x10000000u, G2_HEAP_B_END);
+    {
+        uint32_t ra[2], rb[2];
+        if (g2_heaps(g.bd, ra, rb)) g.heap = g2_heap_create(rb[0], rb[1]);       /* one memory: its one heap, and nothing else allocates here */
+        else g.heap = g2_heap_create(G2_HEAP_B + 0x10000000u, G2_HEAP_B_END);
+    }
     memset(&g.imgs, 0, sizeof g.imgs);
     g.imgs.limit = G2_HANDLES_MAX;          /* image handles are virtual: gpu2core maps them onto board B's table */
     g.hold = g2e_get_int("GPU2_HOLD", 1);

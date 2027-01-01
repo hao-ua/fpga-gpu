@@ -1,11 +1,10 @@
 // gpu_clk_mig — clocking + DDR3 (MIG) wrapper for gpu2.
-//   200 MHz board diff clock -> IBUFDS -> MIG (DDR3 MT41K256M16, 32-bit @400 MHz)
-//   MIG ui_clk (100 MHz) = clk_sys: the GPU + command decoder run synchronous with
+//   200 MHz board diff clock -> IBUFDS -> MIG (DDR3 MT41K256M16, 32-bit)
+//   MIG ui_clk (OC_MHZ) = clk_sys: the GPU + command decoder run synchronous with
 //   memory (no CDC to the framebuffer). clk_idelay (200 MHz) feeds the RGMII
 //   IDELAYCTRL. The native MIG app interface (256-bit, addr[28:0]) is exposed for
-//   the framebuffer. NOTE: 100 MHz (not 125) — the stock board MIG runs DDR3 at
-//   400 MHz; 100 MHz leaves comfortable margin.
-//   OC_MHZ: 100 = the generated MIG IP as it is;
+//   the framebuffer.
+//   OC_MHZ: 100 = the generated MIG IP as it is (DDR3 at 400 MHz);
 //   110 / 120 / 125 = the MIG's own RTL (tools/gen/ip/.../user_design/rtl, read by tools/build_board.tcl with OC_MHZ set)
 //   with its PLL re-parameterised for VCO = 8 x OC_MHZ (200 MHz x M / D), tCK = 1 / (4 OC_MHZ) and CL 7 / CWL 6 (JEDEC for
 //   tCK < 2.5 ns). The IP generator refuses > 800 MT/s on the -2 part (AR 67179), so this is an OVERCLOCK of the PHY: the
@@ -18,7 +17,7 @@ module gpu_clk_mig #(
     input  wire        sys_clk_p, sys_clk_n,   // 200 MHz differential
     input  wire        rst_n,                  // active-low board reset
     // generated clocks / status
-    output wire        clk_sys,                // 100 MHz (= ui_clk)
+    output wire        clk_sys,                // OC_MHZ (= ui_clk)
     output wire        clk_idelay,             // 200 MHz (IDELAYCTRL ref)
     output wire        clk200_raw,             // 200 MHz post-IBUFDS (no BUFG) for video MMCMs
     output wire        rst_sys,                // sync reset, clk_sys domain (active high)

@@ -1,5 +1,5 @@
 # link_board.xdc — board link pins for the board designs (board_a_top / board_b_top), role independent;
-# copied from link_pins.xdc (the link test design, hardware-verified at 100 MHz). The role-dependent clock and
+# the same pins as link_pins.xdc (the link test design). The role-dependent clock and
 # IO timing is applied after synthesis by tools/link_timing.tcl.
 # Lane vector bit -> header pin:  [15:0]->5..20  [16]->21 [17]->22 [18]->23 [19]->24 [20]->25 (LCLK, MRCC)
 #                                  [21]->26  [27:22]->27..32  [31:28]->37..40

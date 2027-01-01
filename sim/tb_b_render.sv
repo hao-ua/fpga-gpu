@@ -25,13 +25,32 @@ module tb_b_render;
     wire w1_req, w1_en, w1_wren, w1_wend, w1_rdy, w1_wdf;
     wire [28:0] w1_a; wire [255:0] w1_d; wire [31:0] w1_m;
 `ifdef TB_NWARP16
-    localparam int TB_FSW = 16;                // -Defines TB_NWARP12 / TB_NWARP16: a warp-count what-if
+    localparam int TB_FSW = 16;                // -Defines TB_NWARP12 / TB_NWARP16: the core with 12 / 16 warps
 `elsif TB_NWARP12
     localparam int TB_FSW = 12;
 `elsif TB_NWARP8
-    localparam int TB_FSW = 8;                 // -Defines TB_NWARP8: the core with 8 warps (a latency-hiding what-if)
+    localparam int TB_FSW = 8;                 // -Defines TB_NWARP8: the core with 8 warps
 `else
     localparam int TB_FSW = 4;
+`endif
+    // the fragment core's lanes per warp: -Defines TB_FSNL4 / TB_FSNL8 / TB_FSNL32 (default 16 = 4 quads a warp; the
+    // frame is the same at every count), and its units per kind: TB_FSU1 / TB_FSU2 (one / two of each; default one
+    // per four lanes)
+`ifdef TB_FSNL4
+    localparam int TB_FSL = 4;
+`elsif TB_FSNL8
+    localparam int TB_FSL = 8;
+`elsif TB_FSNL32
+    localparam int TB_FSL = 32;
+`else
+    localparam int TB_FSL = 16;
+`endif
+`ifdef TB_FSU1
+    localparam int TB_FSU = 1;
+`elsif TB_FSU2
+    localparam int TB_FSU = 2;
+`else
+    localparam int TB_FSU = -1;
 `endif
     // the texture cache's variants: -Defines TB_TC256 (32 KB), TB_TC_HASH (XOR-hashed index),
     // TB_TC_NOPF; the default is the RTL's (512 sets = 64 KB, plain index, next-burst prefetch)
@@ -47,6 +66,38 @@ module tb_b_render;
 `ifdef TB_TC_NOPF
     defparam dut.u_tmu.TC_PF = 1'b0;
 `endif
+    // TB_TC_NOMIX: the plain set index; TB_TC_DM16: every demand fetch in flight noted for merging (8 without);
+    // TB_TC_RUN4 / TB_TC_RUN8 / TB_TC_RUN15: with two back halves, one goes first at the cache for that many lookups
+    // in a row at most; TB_TC_ROW: ... the one whose lookup stays in its DDR bank's open row; TB_TC_NOROW: the
+    // asker of the last lookup; TB_TC_RUN1: the two alternate; TB_TC_B2B: the cache's DDR read commands back to back
+`ifdef TB_TC_RUN1
+    defparam dut.u_tmu.TC_RUN = 1;
+    defparam dut.u_tmu.TC_ROW = 1'b0;
+`endif
+`ifdef TB_TC_B2B
+    defparam dut.u_tmu.TC_B2B = 1'b1;
+`endif
+`ifdef TB_TC_NOMIX
+    defparam dut.u_tmu.TC_MIX = 1'b0;
+`endif
+`ifdef TB_TC_DM16
+    defparam dut.u_tmu.TC_DMN = 16;
+`endif
+`ifdef TB_TC_RUN4
+    defparam dut.u_tmu.TC_RUN = 4;
+`endif
+`ifdef TB_TC_RUN8
+    defparam dut.u_tmu.TC_RUN = 8;
+`endif
+`ifdef TB_TC_ROW
+    defparam dut.u_tmu.TC_ROW = 1'b1;
+`endif
+`ifdef TB_TC_NOROW
+    defparam dut.u_tmu.TC_ROW = 1'b0;
+`endif
+`ifdef TB_TC_RUN15
+    defparam dut.u_tmu.TC_RUN = 15;
+`endif
     // one lever at a time beside TB_BOARD: the cache's next-burst prefetch, the texture unit's
     // two-pixel front stage, 16 TEX entries in the core
 `ifdef TB_PF1
@@ -60,8 +111,8 @@ module tb_b_render;
 `endif
     // MAXW 1280 = the board's (B3D_MAXW) and CELLS 4 096 (B3D_CELLS): the band buffer's depth is what lets a target up to
     // 1024 wide use 8-line bands (a bench MAXW of 256 overflows the buffer with a 256-wide frame at 8 lines)
-    // -Defines TB_NL8: the band buffer doubled to 640 x 8 cells, 8-line bands at every width up to 1280 (a what-if;
-    // generate the frame with BR_NLINES=8)
+    // -Defines TB_NL8: the band buffer doubled to 640 x 8 cells, 8-line bands at every width up to 1280 (generate
+    // the frame with BR_NLINES=8)
 `ifdef TB_NL8
     localparam int TB_NL = 8;
 `else
@@ -74,13 +125,19 @@ module tb_b_render;
 `else
     localparam bit TB_F2D = 1'b1, TB_TPF = 1'b1;
 `endif
+    // -Defines TB_TMU2: the texture unit with two back halves, one per texture-result writer of the core
+`ifdef TB_TMU2
+    localparam int TB_TNB = 2;
+`else
+    localparam int TB_TNB = 1;
+`endif
     // 16 fragment-core triangle slots = the board's; -Defines TB_NTS8: 8 slots
 `ifdef TB_NTS8
     localparam int TB_NTS = 8;
 `else
     localparam int TB_NTS = 16;
 `endif
-    // CELLS: the board's 4 096 (8-line bands up to 1024 wide); the TB_NL8 what-if needs 640 x 8 = 5 120
+    // CELLS: the board's 4 096 (8-line bands up to 1024 wide); TB_NL8 needs 640 x 8 = 5 120
 `ifdef TB_FSPRE
     localparam bit TB_PRE = 1'b1;              // -Defines TB_FSPRE: the program fetched ahead of the launch
 `else
@@ -101,7 +158,7 @@ module tb_b_render;
 `else
     localparam bit TB_STO2 = 1'b1;             // the board's: 2 micro-ops
 `endif
-    // three what-ifs (off on the boards)
+    // three options (off on the boards)
 `ifdef TB_TEX2
     localparam bit TB_TEX2 = 1'b1;             // -Defines TB_TEX2: TEX coordinates one micro-op per pair
 `else
@@ -124,8 +181,9 @@ module tb_b_render;
 `else
     localparam int TB_LDV = 0;                 // the board's (also -Defines TB_LDV0): two issued micro-ops per component
 `endif
-    b_render #(.NLINES(TB_NL), .MAXW(1280), .CELLS((TB_NL == 8) ? 5120 : 4096), .NTS(TB_NTS), .FS_NWARP(TB_FSW), .F2_DUAL(TB_F2D), .TC_PF(TB_TPF), .FS_PRE(TB_PRE),
+    b_render #(.NLINES(TB_NL), .MAXW(1280), .CELLS((TB_NL == 8) ? 5120 : 4096), .NTS(TB_NTS), .FS_NWARP(TB_FSW), .F2_DUAL(TB_F2D), .TC_PF(TB_TPF), .TMU_NB(TB_TNB), .FS_PRE(TB_PRE),
                .TEX_SKIP(TB_SKIP), .TEX_W2(TB_W2), .FS_STO2(TB_STO2), .FS_TEX2(TB_TEX2), .FS_LDV(TB_LDV),
+               .FS_NL(TB_FSL), .FS_NSFU(TB_FSU), .FS_NSC(TB_FSU), .FS_NCVT(TB_FSU), .FS_NINT(TB_FSU),
 `ifdef TB_ADDDSP
                .FS_ADD_DSP(1'b1),
 `endif
@@ -165,7 +223,7 @@ module tb_b_render;
         .w_rdy(w1_rdy), .w_wdf_rdy(w1_wdf),
         .app_en, .app_cmd, .app_addr, .app_wdf_data, .app_wdf_mask, .app_wdf_wren, .app_wdf_end,
         .app_rdy, .app_wdf_rdy, .app_rd_data_valid, .app_rd_data);
-    int mig_err; longint n_wr, n_rd;
+    int mig_err; longint n_wr, n_rd, n_rowsw;
 `ifdef TB_FASTDDR
     localparam int TB_RDLAT = 2, TB_RDYPCT = 100;   // -Defines TB_FASTDDR: a near-ideal DDR (an upper bound for the texture miss path)
 `else
@@ -173,7 +231,7 @@ module tb_b_render;
 `endif
     mig_app_model #(.RD_LAT(TB_RDLAT), .RDY_PCT(TB_RDYPCT), .WDF_PCT(85), .SEED(3)) mig (.ui_clk(clk), .rst, .app_en, .app_cmd,
         .app_addr, .app_wdf_data, .app_wdf_mask, .app_wdf_wren, .app_wdf_end, .app_rdy, .app_wdf_rdy,
-        .app_rd_data, .app_rd_data_valid, .errors(mig_err), .n_wr, .n_rd);
+        .app_rd_data, .app_rd_data_valid, .errors(mig_err), .n_wr, .n_rd, .n_rowsw);
 
     // ---- +BESTALL: the back end stalls in random bursts (the ROP input held), so finished warps pile up behind the core's
     // output latch and slots are reused while the latch still reads them. The core asserts that no STO reaches the store
@@ -186,14 +244,14 @@ module tb_b_render;
         void'($value$plusargs("STALLSEED_%d", sd)); void'($value$plusargs("STALLMAX_%d", hmax));
         forever begin
             repeat (1 + $unsigned($random(sd)) % 60) @(negedge clk);
-            force dut.rop_hold = 1'b1;
+            force dut.u_be.rop_hold = 1'b1;
             repeat (1 + $unsigned($random(sd)) % hmax) @(negedge clk);
-            release dut.rop_hold;
+            release dut.u_be.rop_hold;
         end
     end
     always @(posedge clk) if (dut.u_fs.launch && dut.u_fs.ol_v && dut.u_fs.ol_w == dut.u_fs.ap) n_reuse++;
     generate for (genvar g = 0; g < TB_FSW; g++) begin : CV
-        always @(posedge clk) if (dut.u_fs.WRP[g].hv && (dut.u_fs.WRP[g].cls[4] || dut.u_fs.WRP[g].cls[21]) && dut.u_fs.ol_own[g]) n_stostall++;
+        always @(posedge clk) if (dut.u_fs.WRP[g].u_wp.hv && (dut.u_fs.WRP[g].u_wp.cls[4] || dut.u_fs.WRP[g].u_wp.cls[21]) && dut.u_fs.ol_own[g]) n_stostall++;
     end endgenerate
 
     // ---- render stream source: the head beat and the one after it (the engine may take both); the second
@@ -218,12 +276,12 @@ module tb_b_render;
     int msp [string]; int msp_it_empty = 0, msp_it_blk = 0, msp_tri_wait = 0, msp_tq_qs = 0, msp_tq_zl = 0, msp_tq_qp = 0;
     bit msprof; initial msprof = $test$plusargs("MSPROF");
     always @(posedge clk) if (msprof && dut.busy) begin
-        string k; k = dut.ms.name();
+        string k; k = dut.u_seq.ms.name();
         if (msp.exists(k)) msp[k] = msp[k] + 1; else msp[k] = 1;
-        if (dut.ms == dut.M_ITEM) begin if (!dut.sb_valid) msp_it_empty++; else if (dut.quad_blk) msp_it_blk++; end
-        if (dut.ms == dut.M_TRI && !(dut.sb_valid && dut.sb2_valid)) msp_tri_wait++;
-        if (dut.ms == dut.M_TRIQS) begin
-            if (dut.qs_cnt[dut.cur_qs + 2'd1] != 6'd0) msp_tq_qs++; else if (dut.zl_busy) msp_tq_zl++; else if (dut.qp_busy) msp_tq_qp++;
+        if (dut.u_seq.ms == dut.u_seq.M_ITEM) begin if (!dut.u_seq.sb_valid) msp_it_empty++; else if (dut.quad_blk) msp_it_blk++; end
+        if (dut.u_seq.ms == dut.u_seq.M_TRI && !(dut.u_seq.sb_valid && dut.u_seq.sb2_valid)) msp_tri_wait++;
+        if (dut.u_seq.ms == dut.u_seq.M_TRIQS) begin
+            if (dut.u_lv.qs_cnt[dut.cur_qs + 2'd1] != 6'd0) msp_tq_qs++; else if (dut.zl_busy) msp_tq_zl++; else if (dut.qp_busy) msp_tq_qp++;
         end
     end
     final if (msprof) begin
@@ -235,20 +293,20 @@ module tb_b_render;
     // part-full one — the head quad is of another draw, the quad path ran empty while the sequencer waited (per sequencer
     // state: M_TSWAIT = a fragment-core triangle slot), or 32 cycles without a launchable quad; the cycles the pixel
     // issuer runs, and the quads whose pixel 3 is not covered (an issuer cycle a program without derivatives would not need)
-    int wf_n [1:4]; int wf_draw = 0, wf_idle32 = 0, wf_pi = 0, wf_q = 0, wf_p3 = 0, wf_cov = 0; int wf_seq [string];
-    bit wfill; initial begin wfill = $test$plusargs("WFILL"); for (int i = 1; i <= 4; i++) wf_n[i] = 0; end
+    int wf_n [1:8]; int wf_draw = 0, wf_idle32 = 0, wf_pi = 0, wf_q = 0, wf_p3 = 0, wf_cov = 0; int wf_seq [string];
+    bit wfill; initial begin wfill = $test$plusargs("WFILL"); for (int i = 1; i <= 8; i++) wf_n[i] = 0; end
     always @(posedge clk) if (wfill && dut.busy) begin
         if (dut.fs_start) wf_n[$countones(dut.fs_in_active) / 4]++;
         if (dut.pi_run) wf_pi++;
-        if (dut.ls == dut.L_IDLE && !dut.rs_drop) begin
-            if (dut.hd_pass && !dut.hd_bank) wf_draw++;
-            else if (!(dut.hd_pass && dut.ctx_ok) && !dut.hd_ok && dut.lf_force) begin
-                if (!(dut.qpath_empty && dut.seq_wait)) wf_idle32++;
-                else begin string k; k = dut.ms.name(); if (wf_seq.exists(k)) wf_seq[k] = wf_seq[k] + 1; else wf_seq[k] = 1; end
+        if (dut.u_ln.ls == dut.u_ln.L_IDLE && !dut.u_ln.rs_drop) begin
+            if (dut.u_ln.hd_pass && !dut.u_ln.hd_bank) wf_draw++;
+            else if (!(dut.u_ln.hd_pass && dut.u_ln.ctx_ok) && !dut.u_ln.hd_ok && dut.u_ln.lf_force) begin
+                if (!(dut.u_ln.qpath_empty && dut.seq_wait)) wf_idle32++;
+                else begin string k; k = dut.u_seq.ms.name(); if (wf_seq.exists(k)) wf_seq[k] = wf_seq[k] + 1; else wf_seq[k] = 1; end
             end
         end
-        if (dut.ls == dut.L_ROW && dut.lrow == 2'd3) begin
-            wf_q++; wf_cov += $countones(dut.qf_cov[dut.qh]); if (!dut.qf_cov[dut.qh][3]) wf_p3++;
+        if (dut.u_ln.ls == dut.u_ln.L_ROW && dut.u_ln.lrow == 2'd3) begin
+            wf_q++; wf_cov += $countones(dut.u_ln.qf_cov[dut.u_ln.qh]); if (!dut.u_ln.qf_cov[dut.u_ln.qh][3]) wf_p3++;
         end
     end
     // +WFILL also: a warp's life in the core, averaged — launch to its first issue, launch to finished, finished to
@@ -275,16 +333,16 @@ module tb_b_render;
     longint wb_fin = 0, wb_noiv = 0, wb_fill = 0, wb_flush = 0, wb_end = 0, wb_sto = 0, wb_hz = 0, wb_hl = 0, wb_acc = 0, wb_wbc = 0, wb_other = 0;
     generate for (genvar g = 0; g < TB_FSW; g++) begin : WB
         always @(posedge clk) if (wfill && dut.busy && !dut.u_fs.issue && (&dut.u_fs.busy_v[TB_FSW-1:0])) begin
-            if (dut.u_fs.WRP[g].fin) wb_fin++;
-            else if (!dut.u_fs.WRP[g].iv) wb_noiv++;
-            else if (dut.u_fs.WRP[g].fill_d) wb_fill++;
-            else if (dut.u_fs.WRP[g].q_flush_d) wb_flush++;
-            else if (dut.u_fs.WRP[g].is_end) wb_end++;
-            else if ((dut.u_fs.WRP[g].cls[4] || dut.u_fs.WRP[g].cls[21]) && dut.u_fs.ol_own[g]) wb_sto++;
-            else if (dut.u_fs.WRP[g].hl) wb_hl++;
-            else if (|(dut.u_fs.WRP[g].hz)) wb_hz++;
-            else if (dut.u_fs.WRP[g].stall) wb_acc++;
-            else if (dut.u_fs.WRP[g].wbc) wb_wbc++;
+            if (dut.u_fs.WRP[g].u_wp.fin) wb_fin++;
+            else if (!dut.u_fs.WRP[g].u_wp.iv) wb_noiv++;
+            else if (dut.u_fs.WRP[g].u_wp.fill_d) wb_fill++;
+            else if (dut.u_fs.WRP[g].u_wp.q_flush_d) wb_flush++;
+            else if (dut.u_fs.WRP[g].u_wp.is_end) wb_end++;
+            else if ((dut.u_fs.WRP[g].u_wp.cls[4] || dut.u_fs.WRP[g].u_wp.cls[21]) && dut.u_fs.ol_own[g]) wb_sto++;
+            else if (dut.u_fs.WRP[g].u_wp.hl) wb_hl++;
+            else if (|(dut.u_fs.WRP[g].u_wp.hz)) wb_hz++;
+            else if (dut.u_fs.WRP[g].u_wp.stall) wb_acc++;
+            else if (dut.u_fs.WRP[g].u_wp.wbc) wb_wbc++;
             else wb_other++;
         end
     end endgenerate
@@ -296,6 +354,8 @@ module tb_b_render;
                      wl_n, real'(wl_first) / wl_n, real'(wl_fin) / wl_n, real'(wl_ret) / wl_n, real'(wl_idle) / wl_n, wl_bub, wl_bub8);
         $display("WFILL warps started with 1 / 2 / 3 / 4 quads: %0d / %0d / %0d / %0d (%0.2f quads per warp)", wf_n[1], wf_n[2], wf_n[3], wf_n[4],
                  real'(wf_n[1] + 2*wf_n[2] + 3*wf_n[3] + 4*wf_n[4]) / ((wf_n[1] + wf_n[2] + wf_n[3] + wf_n[4]) == 0 ? 1 : (wf_n[1] + wf_n[2] + wf_n[3] + wf_n[4])));
+        if (TB_FSL > 16)                                            // (the line above then counts the warps of up to 4 quads only)
+            $display("WFILL warps started with 5 / 6 / 7 / 8 quads: %0d / %0d / %0d / %0d", wf_n[5], wf_n[6], wf_n[7], wf_n[8]);
         $display("WFILL part-full starts: another draw %0d, 32 idle cycles %0d", wf_draw, wf_idle32);
         foreach (wf_seq[k]) $display("WFILL part-full start, quad path empty, sequencer in %-9s %0d", k, wf_seq[k]);
         $display("WFILL launched quads %0d: %0.2f covered pixels per quad, pixel 3 not covered in %0d; pixel issuer runs %0d cycles",
@@ -306,9 +366,9 @@ module tb_b_render;
     // only the frame's first band may: every later band is preloaded while the one before it renders (the band below, or
     // the one its BAND item names)
     int n_bstart = 0, n_bload = 0;
-    always @(posedge clk) if (!rst && dut.band_start && dut.u_rop.st == dut.u_rop.S_IDLE) begin
+    always @(posedge clk) if (!rst && dut.band_start && dut.u_rop.u_band.st == dut.u_rop.u_band.S_IDLE) begin
         n_bstart++;
-        if (!dut.u_rop.fast && !(dut.u_rop.pf_ok[dut.u_rop.rbk] && dut.u_rop.pf_y0[dut.u_rop.rbk] == dut.band_y0)) n_bload++;
+        if (!dut.u_rop.u_band.fast && !(dut.u_rop.u_band.pf_ok[dut.u_rop.u_band.rbk] && dut.u_rop.u_band.pf_y0[dut.u_rop.u_band.rbk] == dut.band_y0)) n_bload++;
     end
     int err = 0; int W, H, bpp;
     initial begin
@@ -347,7 +407,7 @@ module tb_b_render;
         @(negedge clk); go = 1; @(negedge clk); go = 0;
         while (!done) @(posedge clk);
         $display("tb_b_render: frame done in %0d cycles: %0d quads launched, %0d early-depth drops after quad_setup, %0d in the early queue%s, %0d triangles, %0d errors",
-                 ($time - t0) / 10, c_quads, c_ezrej, dut.c_ezrej1, dut.ez_audit ? " (+EZAUDIT: checked, not dropped)" : "", c_tris, c_errs);
+                 ($time - t0) / 10, c_quads, c_ezrej, dut.c_ezrej1, dut.u_eq.ez_audit ? " (+EZAUDIT: checked, not dropped)" : "", c_tris, c_errs);
         // the engine's own counters against the bench's frame time; the split for the record
         $display("tb_b_render: perf frame %0d cycles: flush %0d, band change %0d, draw change %0d, FS busy %0d, band set-up %0d, stream empty %0d, ROP stall %0d; frame_err %b",
                  perf[0 +: 32], perf[32 +: 32], perf[64 +: 32], perf[96 +: 32], perf[128 +: 32], perf[160 +: 32], perf[192 +: 32], perf[224 +: 32], frame_err);
@@ -358,11 +418,13 @@ module tb_b_render;
         if (frame_err) begin err++; $display("  frame_err set (a stack violation)"); end
         if (c_errs != 0 || c_frames != 1) begin err++; $display("  c_errs %0d c_frames %0d", c_errs, c_frames); end
         $display("tb_b_render: band-buffer cross-port collisions (a peek of the cell written in the same cycle): bank 0 %0d, 1 %0d, 2 %0d",
-                 dut.u_rop.BANK[0].INF.n_col, dut.u_rop.BANK[1].INF.n_col, dut.u_rop.BANK[2].INF.n_col);
+                 dut.u_rop.u_banks.BANK[0].INF.n_col, dut.u_rop.u_banks.BANK[1].INF.n_col, dut.u_rop.u_banks.BANK[2].INF.n_col);
         $display("tb_b_render: output latch covered: %0d launches into the slot being read, %0d cycles a STO waited for it", n_reuse, n_stostall);
         $display("tb_b_render: %0d bands started, %0d of them loaded without a preload", n_bstart, n_bload);
         if (n_bload > 1) begin err++; $display("  %0d bands loaded without a preload (only the frame's first may be)", n_bload); end
         repeat (50) @(posedge clk);
+        // the memory model has executed every write it took (with +MIGROW_n the last ones wait for their rows)
+        for (int k = 0; k < 2000 && (mig.cq.size() != 0 || mig.dq.size() != 0); k++) @(posedge clk);
         fd = $fopen("tools/gen/br_expect.hex", "r");
         for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) begin
             reg [255:0] bur; reg [31:0] got; longint wa;
@@ -408,27 +470,27 @@ module tb_b_render;
     initial flf = $fopen("br_rtl_frags.txt", "w");
     always @(posedge clk) begin
         // (two pixels of a row per beat: one F line per valid pixel, x and x + 1)
-        if (dut.br_valid && dut.br_ready) for (int p = 0; p < 2; p++) if (dut.br_pv[p])
+        if (dut.u_be.br_valid && dut.u_be.br_ready) for (int p = 0; p < 2; p++) if (dut.br_pv[p])
             $fdisplay(flf, "F %0h %0h %0h %0h", dut.br_x + p, dut.br_y, dut.br_c16[p*52 +: 52], dut.br_z[p*24 +: 24]);
-        if (dut.rs_drop) $fdisplay(flf, "D %0h %0h", dut.qf_qx[dut.qh], dut.qf_qy[dut.qh]);
+        if (dut.u_ln.rs_drop) $fdisplay(flf, "D %0h %0h", dut.u_ln.qf_qx[dut.u_ln.qh], dut.u_ln.qf_qy[dut.u_ln.qh]);
         // the early-depth peeks (late: after quad_setup, exact; early: the early queue's bounds) as their depths land
         if (dut.pd3_v && !dut.pd3_e) $fdisplay(flf, "PL %0h %0h row %0d stored %h d24 %h cov %b func %0d hit %b slot %0d next %b rs_slot %0d",
-            dut.qf_qx[dut.pd3_s], dut.qf_qy[dut.pd3_s], dut.pd3_p, dut.pk_z, dut.qf_d24[dut.pd3_s], dut.qf_cov[dut.pd3_s], dut.ds_pv.depth_func,
-            dut.pk_hit, dut.qf_slot[dut.pd3_s], dut.u_rop.pk_next_q, dut.rs_slot);
+            dut.u_ln.qf_qx[dut.pd3_s], dut.u_ln.qf_qy[dut.pd3_s], dut.pd3_p, dut.pk_z, dut.u_ln.qf_d24[dut.pd3_s], dut.u_ln.qf_cov[dut.pd3_s], dut.u_ln.ds_pv.depth_func,
+            dut.u_ln.pk_hit, dut.u_ln.qf_slot[dut.pd3_s], dut.u_rop.u_peek.pk_next_q, dut.rs_slot);
         if (dut.pd3_v && dut.pd3_e) $fdisplay(flf, "PE %0h %0h row %0d stored %h bounds %h cov %b func %0d rej %b",
-            dut.eq_qx[dut.pd3_s], dut.eq_qy[dut.pd3_s], dut.pd3_p, dut.pk_z, dut.pd_bd, dut.pd_cov, dut.pd_f, dut.pd_rej);
+            dut.u_eq.eq_qx[dut.pd3_s], dut.u_eq.eq_qy[dut.pd3_s], dut.pd3_p, dut.pk_z, dut.u_eq.pd_bd, dut.u_eq.pd_cov, dut.u_eq.pd_f, dut.u_eq.pd_rej);
         if (dut.pk_en) $fdisplay(flf, "K x %0h y %0h next %b band_y0 %0h", dut.pk_x, dut.pk_y, dut.pk_next, dut.band_y0);
-        if (dut.ls == dut.L_ROW && dut.lrow == 2'd3) $fdisplay(flf, "L %0h %0h %h", dut.qf_qx[dut.qh], dut.qf_qy[dut.qh], dut.qf_lam[dut.qh]);
+        if (dut.u_ln.ls == dut.u_ln.L_ROW && dut.u_ln.lrow == 2'd3) $fdisplay(flf, "L %0h %0h %h", dut.u_ln.qf_qx[dut.u_ln.qh], dut.u_ln.qf_qy[dut.u_ln.qh], dut.u_ln.qf_lam[dut.u_ln.qh]);
         if (dut.fs_vw_we) $fdisplay(flf, "R%0d quad %0d %h", dut.fs_vw_row, dut.fs_vw_quad, dut.fs_vw_data);   // the launch rows as written
-        if (dut.bs == dut.B_ROW) $fdisplay(flf, "O quad %0d row %0d %h", dut.bqi, dut.brow, dut.fs_out_row);     // the FS output rows
-        if (dut.ls == dut.L_ROW && dut.lrow == 2'd3)
+        if (dut.u_be.bs == dut.u_be.B_ROW) $fdisplay(flf, "O quad %0d row %0d %h", dut.u_be.bqi, dut.u_be.brow, dut.fs_out_row);     // the FS output rows
+        if (dut.u_ln.ls == dut.u_ln.L_ROW && dut.u_ln.lrow == 2'd3)
             for (int vi = 0; vi < 2; vi++) for (int c = 0; c < 4; c++)
-                $fdisplay(flf, "T slot %0d v%0d.%0d {D2, D1, f0} %h", dut.qf_ts[dut.qh], vi, c, dut.u_fs.TS[0].tmem[{dut.qf_ts[dut.qh], 3'(vi), 2'(c)}]);
+                $fdisplay(flf, "T slot %0d v%0d.%0d {D2, D1, f0} %h", dut.u_ln.qf_ts[dut.u_ln.qh], vi, c, dut.u_fs.LQ[0].u_ln.tmem[{dut.u_ln.qf_ts[dut.u_ln.qh], 3'(vi), 2'(c)}]);
         if (dut.u_qs.o_valid) $fdisplay(flf, "S tag %0d z %h fw %h l1 %h l2 %h mu1 %h mu2 %h d24 %h fc %h %h %h", dut.u_qs.o_tag, dut.u_qs.o_z,
             dut.u_qs.o_fw, dut.u_qs.o_l1, dut.u_qs.o_l2, dut.u_qs.o_mu1, dut.u_qs.o_mu2, dut.u_qs.o_d24, dut.u_qs.o_fcx, dut.u_qs.o_fcy, dut.u_qs.o_fcz);
-        if (dut.ls == dut.L_ROW && dut.lrow == 2'd3) $fdisplay(flf, "# u0 %h u1 %h u2 %h front %b ts %0d warp %0d quad %0d iram0 %h tri %h", dut.u_fs.params[0],
-            dut.u_fs.params[1], dut.u_fs.params[2], dut.qf_front[dut.qh], dut.qf_ts[dut.qh], dut.fs_in_warp, dut.lq, dut.u_fs.iram[0],
-            dut.u_fs.TS[0].tmem[{dut.qf_ts[dut.qh], 5'd0}]);
+        if (dut.u_ln.ls == dut.u_ln.L_ROW && dut.u_ln.lrow == 2'd3) $fdisplay(flf, "# u0 %h u1 %h u2 %h front %b ts %0d warp %0d quad %0d iram0 %h tri %h", dut.u_fs.LQ[0].u_ln.params[0],
+            dut.u_fs.LQ[0].u_ln.params[1], dut.u_fs.LQ[0].u_ln.params[2], dut.u_ln.qf_front[dut.u_ln.qh], dut.u_ln.qf_ts[dut.u_ln.qh], dut.fs_in_warp, dut.u_ln.lq, dut.u_fs.u_fetch.iram[0],
+            dut.u_fs.LQ[0].u_ln.tmem[{dut.u_ln.qf_ts[dut.u_ln.qh], 5'd0}]);
     end
 `endif
     longint cyc = 0;
@@ -436,17 +498,17 @@ module tb_b_render;
     // trace one pixel (+PX_x,PY_y defaults 15, 29): ROP accept / write, flush burst
     int px = 15, py = 29;
     always @(posedge clk) begin
-        if (dut.br_valid && dut.br_ready && dut.br_x == px && dut.br_y == py)
+        if (dut.u_be.br_valid && dut.u_be.br_ready && dut.br_x == px && dut.br_y == py)
             $display("  [%0d] ROP accept (%0d,%0d) c16 %h z %h band_y0 %0d st %0d rbk %0d", cyc, px, py, dut.br_c16, dut.br_z,
-                     dut.band_y0, dut.u_rop.st, dut.u_rop.rbk);
-        if (dut.u_rop.v6 && dut.u_rop.s6_addr == (py % 4) * W + px && dut.band_y0 == py / 4 * 4)
-            $display("  [%0d] ROP write cell %0d word %h cw %b rbk %0d", cyc, dut.u_rop.s6_addr, dut.u_rop.pipe_wr_word,
-                     dut.u_rop.s6_cw, dut.u_rop.rbk);
+                     dut.band_y0, dut.u_rop.u_band.st, dut.u_rop.u_band.rbk);
+        if (dut.u_rop.u_rmw.v6 && dut.u_rop.u_rmw.s6_addr == (py % 4) * W + px && dut.band_y0 == py / 4 * 4)
+            $display("  [%0d] ROP write cell %0d word %h cw %b rbk %0d", cyc, dut.u_rop.u_rmw.s6_addr, dut.u_rop.u_rmw.pipe_wr_word,
+                     dut.u_rop.u_rmw.s6_cw, dut.u_rop.u_band.rbk);
         if (w1_en && w1_rdy && w1_a == rt_base + py * W + (px / 8) * 8)
             $display("  [%0d] flush burst for (%0d,%0d): %h", cyc, px, py, w1_d[(px % 8) * 32 +: 32]);
         if (dut.band_start) $display("  [%0d] band start %0d (b_rop st %0d pf_ok %b%b%b pf_y0 %0d %0d %0d rbk %0d pbk %0d)", cyc,
-            dut.band_y0, dut.u_rop.st, dut.u_rop.pf_ok[0], dut.u_rop.pf_ok[1], dut.u_rop.pf_ok[2], dut.u_rop.pf_y0[0],
-            dut.u_rop.pf_y0[1], dut.u_rop.pf_y0[2], dut.u_rop.rbk, dut.u_rop.pbk);
+            dut.band_y0, dut.u_rop.u_band.st, dut.u_rop.u_band.pf_ok[0], dut.u_rop.u_band.pf_ok[1], dut.u_rop.u_band.pf_ok[2], dut.u_rop.u_band.pf_y0[0],
+            dut.u_rop.u_band.pf_y0[1], dut.u_rop.u_band.pf_y0[2], dut.u_rop.u_band.rbk, dut.u_rop.u_band.pbk);
     end
 `endif
 `ifdef PROF
@@ -458,22 +520,22 @@ module tb_b_render;
         p_eq_full, p_eq_lane, p_eq_band, p_eq_port, p_eq_head, p_eq_credit, p_eq_drop);
     always @(posedge clk) if (busy) begin
         p_run++;
-        if (dut.ms == dut.M_ITEM && !dut.sb_valid) p_rs_empty++;
-        if (dut.ms == dut.M_ITEM) p_ms_item++;
-        if (dut.eq_cnt != 0) p_q_full++;
+        if (dut.u_seq.ms == dut.u_seq.M_ITEM && !dut.u_seq.sb_valid) p_rs_empty++;
+        if (dut.u_seq.ms == dut.u_seq.M_ITEM) p_ms_item++;
+        if (dut.u_eq.eq_cnt != 0) p_q_full++;
         if (dut.qf_cnt == 5'd16) p_qf_full++;
         // the early queue
-        if (dut.ms == dut.M_ITEM && dut.quad_blk) p_eq_full++;
-        if (dut.ep_ne && !dut.eq_lv[dut.ep]) p_eq_lane++;
-        if (dut.ep_ne && dut.eq_lv[dut.ep] && dut.ez_elig && !dut.e_req && !dut.l_req) p_eq_band++;
-        if (dut.ep_ne && dut.e_req && dut.l_req) p_eq_port++;
-        if (dut.eq_cnt != 0 && !dut.eq_vd[dut.eq_h]) p_eq_head++;
-        if (dut.eq_hv && !dut.eq_rej[dut.eq_h] && !dut.q_take) p_eq_credit++;
-        if (dut.e_drop) p_eq_drop++;
+        if (dut.u_seq.ms == dut.u_seq.M_ITEM && dut.quad_blk) p_eq_full++;
+        if (dut.u_eq.ep_ne && !dut.u_eq.eq_lv[dut.u_eq.ep]) p_eq_lane++;
+        if (dut.u_eq.ep_ne && dut.u_eq.eq_lv[dut.u_eq.ep] && dut.u_eq.ez_elig && !dut.e_req && !dut.l_req) p_eq_band++;
+        if (dut.u_eq.ep_ne && dut.e_req && dut.l_req) p_eq_port++;
+        if (dut.u_eq.eq_cnt != 0 && !dut.u_eq.eq_vd[dut.u_eq.eq_h]) p_eq_head++;
+        if (dut.u_eq.eq_hv && !dut.u_eq.eq_rej[dut.u_eq.eq_h] && !dut.q_take) p_eq_credit++;
+        if (dut.u_eq.e_drop) p_eq_drop++;
         if (dut.lw_ctx) p_launch_wait_ctx++;
-        if (dut.ls != dut.L_IDLE) p_ls_busy++;
-        if (dut.bq_v) p_bq_busy++;
-        if (dut.br_valid && !dut.br_ready) p_br_stall++;
+        if (dut.u_ln.ls != dut.u_ln.L_IDLE) p_ls_busy++;
+        if (dut.u_be.bq_v) p_bq_busy++;
+        if (dut.u_be.br_valid && !dut.u_be.br_ready) p_br_stall++;
         if (&dut.u_fs.busy_v) p_fs_busy4++;
         if (dut.fs_idle) p_fs_idle++;
     end
@@ -507,27 +569,78 @@ module tb_b_render;
         end
         if (sk_all) force dut.tsk = 2'b11;
     end
-    always @(posedge clk) if (sk_chk && !rst && dut.ms == dut.M_PROG && !dut.fe_go && dut.pg_n == dut.dsl.plen && dut.fe_done) begin : skc
+    always @(posedge clk) if (sk_chk && !rst && dut.u_seq.ms == dut.u_seq.M_PROG && !dut.fe_go && dut.u_seq.pg_n == dut.u_seq.dsl.plen && dut.fe_done) begin : skc
         bit found, exp, got; found = 0; exp = 0; got = !(dut.tk_bad || dut.tk_badn);
-        for (int i = 0; i < sk_n; i++) if (sk_tab[i][28:0] == dut.dsl.prog) begin found = 1; exp = sk_tab[i][31]; end
+        for (int i = 0; i < sk_n; i++) if (sk_tab[i][28:0] == dut.u_seq.dsl.prog) begin found = 1; exp = sk_tab[i][31]; end
         sk_seen++;
         if (!found || got !== exp) begin
             sk_err++;
-            $display("  SKIPCHK: program at %h: the scan says %0d, the model %0d%s", dut.dsl.prog, got, exp, found ? "" : " (not in br_skip.hex)");
+            $display("  SKIPCHK: program at %h: the scan says %0d, the model %0d%s", dut.u_seq.dsl.prog, got, exp, found ? "" : " (not in br_skip.hex)");
         end
     end
     // the sample skip: requests with fewer than 4 pixels to sample and the pixels left out; cycles a quad's last job waited for the
     // result spacing (lp_c); programs scanned and how many may skip
     longint ts_mreq = 0, ts_mpix = 0, ts_pace = 0, ts_scan = 0, ts_scanok = 0;
+    // the texture unit's back halves, one bit (or count) each: the events the counters below add up over them
+    wire [TB_TNB-1:0] bh_pace, bh_need, bh_alloc, bh_bref, bh_bref_free, bh_bfill, bh_blq, bh_jffull, bh_fldata, bh_cqfull,
+                      bh_fl, bh_f4v, bh_f4wait, bh_astall, bh_jfne, bh_e4, bh_e5, bh_e6, bh_turn;
+    wire [2:0] bh_dist [0:TB_TNB-1];
+    function automatic int bh_cnt(input [TB_TNB-1:0] v); bh_cnt = 0; for (int k = 0; k < TB_TNB; k++) bh_cnt += v[k]; endfunction
+    generate for (genvar gk = 0; gk < TB_TNB; gk++) begin : TSB
+        wire data_in = dut.u_tmu.BH[gk].u_bh.U_BURST.jq_inc ||
+                       (dut.u_tmu.BH[gk].u_bh.U_BURST.bd_v[dut.u_tmu.BH[gk].u_bh.U_BURST.jq_e[0]] && dut.u_tmu.BH[gk].u_bh.U_BURST.bd_v[dut.u_tmu.BH[gk].u_bh.U_BURST.jq_e[1]] &&
+                        dut.u_tmu.BH[gk].u_bh.U_BURST.bd_v[dut.u_tmu.BH[gk].u_bh.U_BURST.jq_e[2]] && dut.u_tmu.BH[gk].u_bh.U_BURST.bd_v[dut.u_tmu.BH[gk].u_bh.U_BURST.jq_e[3]]);
+        wire res_hd = dut.u_tmu.BH[gk].u_bh.U_BURST.jf_ne && dut.u_tmu.BH[gk].u_bh.U_BURST.jq_res && data_in;
+        assign bh_pace[gk] = res_hd && dut.u_tmu.BH[gk].u_bh.U_BURST.lp_n[dut.u_tmu.BH[gk].u_bh.U_BURST.jq_cl];
+        assign bh_turn[gk] = res_hd && !dut.u_tmu.BH[gk].u_bh.U_BURST.res_go;   // its result waits for the other back half's
+        assign bh_need[gk] = dut.u_tmu.BH[gk].u_bh.U_BURST.a_need;
+        assign bh_alloc[gk] = dut.u_tmu.BH[gk].u_bh.U_BURST.a_alloc;
+        wire blk = dut.u_tmu.BH[gk].u_bh.U_BURST.a_need && !dut.u_tmu.BH[gk].u_bh.U_BURST.a_alloc;
+        wire ref_ap = dut.u_tmu.BH[gk].u_bh.U_BURST.bt_ref[dut.u_tmu.BH[gk].u_bh.U_BURST.bt_ap] != 0 || dut.u_tmu.BH[gk].u_bh.U_BURST.pend[dut.u_tmu.BH[gk].u_bh.U_BURST.bt_ap];
+        wire fill_ap = dut.u_tmu.BH[gk].u_bh.U_BURST.bt_v[dut.u_tmu.BH[gk].u_bh.U_BURST.bt_ap] && !dut.u_tmu.BH[gk].u_bh.U_BURST.bd_v[dut.u_tmu.BH[gk].u_bh.U_BURST.bt_ap];
+        reg free_any;                                         // free entries elsewhere (a free-list allocator would go on)
+        always @* begin
+            free_any = 1'b0;
+            for (int e = 0; e < 16; e++)
+                if (dut.u_tmu.BH[gk].u_bh.U_BURST.bt_ref[e] == 0 && !dut.u_tmu.BH[gk].u_bh.U_BURST.pend[e] &&
+                    (dut.u_tmu.BH[gk].u_bh.U_BURST.bd_v[e] || !dut.u_tmu.BH[gk].u_bh.U_BURST.bt_v[e])) free_any = 1'b1;
+        end
+        assign bh_bref[gk] = blk && ref_ap;
+        assign bh_bref_free[gk] = blk && ref_ap && free_any;
+        assign bh_bfill[gk] = blk && !ref_ap && fill_ap;
+        assign bh_blq[gk] = blk && !ref_ap && !fill_ap && (dut.u_tmu.BH[gk].u_bh.U_BURST.lq_n >= 16);
+        assign bh_fl[gk] = dut.u_tmu.BH[gk].u_bh.U_BURST.fl_rdy;
+        assign bh_dist[gk] = bh_fl[gk] ? 3'd1 + 3'(dut.u_tmu.BH[gk].u_bh.U_BURST.fl_dist[1] === 1'b1) + 3'(dut.u_tmu.BH[gk].u_bh.U_BURST.fl_dist[2] === 1'b1)
+                                         + 3'(dut.u_tmu.BH[gk].u_bh.U_BURST.fl_dist[3] === 1'b1) : 3'd0;
+        assign bh_jffull[gk] = dut.u_tmu.BH[gk].u_bh.U_BURST.hv && dut.u_tmu.BH[gk].u_bh.U_BURST.jf_full;
+        assign bh_fldata[gk] = dut.u_tmu.BH[gk].u_bh.U_BURST.jf_ne && !dut.u_tmu.BH[gk].u_bh.U_BURST.fl_rdy;
+        assign bh_cqfull[gk] = dut.u_tmu.BH[gk].u_bh.U_BURST.lu_valid && !dut.u_tmu.BH[gk].u_bh.U_BURST.lu_ready;
+        assign bh_f4v[gk] = dut.u_tmu.BH[gk].u_bh.U_JOBS.f4_v;
+        assign bh_f4wait[gk] = dut.u_tmu.BH[gk].u_bh.U_JOBS.f4_v && !dut.u_tmu.BH[gk].u_bh.t_en;
+        assign bh_astall[gk] = dut.u_tmu.BH[gk].u_bh.U_BURST.hv && !dut.u_tmu.BH[gk].u_bh.U_BURST.a_push;
+        assign bh_jfne[gk] = dut.u_tmu.BH[gk].u_bh.U_BURST.jf_ne;
+        assign bh_e4[gk] = dut.u_tmu.BH[gk].u_bh.U_JOBS.f4_v && dut.u_tmu.BH[gk].u_bh.t_take && dut.u_tmu.BH[gk].u_bh.U_JOBS.f4_lastjob;
+        assign bh_e5[gk] = dut.u_tmu.BH[gk].u_bh.U_BURST.jw_v && dut.u_tmu.BH[gk].u_bh.U_BURST.jw_last && dut.u_tmu.BH[gk].u_bh.U_BURST.jw_lastpix;
+        assign bh_e6[gk] = dut.u_tmu.BH[gk].u_bh.U_BURST.fl_rdy && dut.u_tmu.BH[gk].u_bh.U_BURST.jq_res;
+    end endgenerate
+    longint ts_turn = 0;
+    // the texture cache's DDR side: lookups in flight (the completion queue's fill, and the cycles it is full), cycles a
+    // read waits for its command, reads commanded and not yet back (their sum, and the cycles with none)
+    longint ts_cq = 0, ts_cq16 = 0, ts_mfw = 0, ts_mfo = 0, ts_mfo0 = 0;
+    always @(posedge clk) if (ts_on && busy) begin
+        ts_cq += dut.u_tmu.U_CACHE.U_TC.cq_cnt;
+        if (dut.u_tmu.U_CACHE.U_TC.cq_cnt == 16) ts_cq16++;
+        if (dut.u_tmu.U_CACHE.U_TC.mf_i != dut.u_tmu.U_CACHE.U_TC.mf_t) ts_mfw++;
+        ts_mfo += 6'(dut.u_tmu.U_CACHE.U_TC.mf_i - dut.u_tmu.U_CACHE.U_TC.mf_h);
+        if (dut.u_tmu.U_CACHE.U_TC.mf_i == dut.u_tmu.U_CACHE.U_TC.mf_h) ts_mfo0++;
+    end
     always @(posedge clk) if (ts_on && busy) begin
         if (dut.tx_req && dut.tx_ready) begin
             if (dut.tx_mask != 4'hF) ts_mreq++;
             for (int p = 0; p < 4; p++) if (dut.tx_mask[p] !== 1'b1) ts_mpix++;
         end
-        if (dut.u_tmu.jf_ne && dut.u_tmu.jq_res && dut.u_tmu.lp_n[dut.u_tmu.jq_cl] &&
-            (dut.u_tmu.jq_inc || (dut.u_tmu.bd_v[dut.u_tmu.jq_e[0]] && dut.u_tmu.bd_v[dut.u_tmu.jq_e[1]] &&
-                                  dut.u_tmu.bd_v[dut.u_tmu.jq_e[2]] && dut.u_tmu.bd_v[dut.u_tmu.jq_e[3]]))) ts_pace++;
-        if (dut.ms == dut.M_PROG && !dut.fe_go && dut.pg_n == dut.dsl.plen && dut.fe_done) begin
+        ts_pace += bh_cnt(bh_pace); ts_turn += bh_cnt(bh_turn);
+        if (dut.u_seq.ms == dut.u_seq.M_PROG && !dut.fe_go && dut.u_seq.pg_n == dut.u_seq.dsl.plen && dut.fe_done) begin
             ts_scan++; if (!(dut.tk_bad || dut.tk_badn)) ts_scanok++;
         end
     end
@@ -540,33 +653,19 @@ module tb_b_render;
         if (dut.u_fs.issue) ts_issue++;
         for (int w = 0; w < TB_FSW; w++) if (dut.u_fs.busy_v[w] === 1'b1) ts_warps++;
         ts_texlive += dut.u_fs.tex_live;
-        if (dut.u_tmu.a_need) ts_need++;
-        if (dut.u_tmu.a_alloc) ts_alloc++;
-        if (dut.u_tmu.a_need && !dut.u_tmu.a_alloc) begin
-            if (dut.u_tmu.bt_ref[dut.u_tmu.bt_ap] != 0 || dut.u_tmu.pend[dut.u_tmu.bt_ap]) begin : rr
-                int nf; nf = 0;                                   // free entries elsewhere (a free-list allocator would go on)
-                for (int e = 0; e < 16; e++)
-                    if (dut.u_tmu.bt_ref[e] == 0 && !dut.u_tmu.pend[e] && (dut.u_tmu.bd_v[e] || !dut.u_tmu.bt_v[e])) nf++;
-                ts_bref++; if (nf != 0) ts_bref_free++;
-            end
-            else if (dut.u_tmu.bt_v[dut.u_tmu.bt_ap] && !dut.u_tmu.bd_v[dut.u_tmu.bt_ap]) ts_bfill++;
-            else if (dut.u_tmu.lq_n >= 16) ts_blq++;
-        end
-        if (dut.u_tmu.fl_rdy) for (int k = 0; k < 4; k++) if (dut.u_tmu.fl_dist[k] === 1'b1) ts_dist++;   // (bit 0 is constant 1)
-        if (dut.u_tmu.hv && dut.u_tmu.jf_full) ts_jffull++;
-        if (dut.u_tmu.jf_ne && !dut.u_tmu.fl_rdy) ts_fldata++;
-        if (dut.u_tmu.lu_valid && !dut.u_tmu.lu_ready) ts_cqfull++;
-        if (dut.u_tmu.busy) ts_tmubusy++;
-        if (dut.u_tmu.t_take) ts_job++;
-        if (dut.u_tmu.fl_rdy) ts_fl++;
-        if (dut.u_tmu.f4_v) ts_f4v++;
-        if (dut.u_tmu.f4_v && !dut.u_tmu.t_en) ts_f4wait++;
-        if (dut.u_tmu.hv && !dut.u_tmu.a_push) ts_astall++;
-        if (dut.u_tmu.jf_ne) ts_jfne++;
-        if (dut.u_tmu.f2_run) ts_f2++;
-        if (dut.u_tmu.wf_full) ts_wffull++;
-        if (dut.u_tmu.f1_v && !dut.u_tmu.f1_ltok) ts_f1blk++;
-        if (dut.u_tmu.rq_ne) ts_rq++;
+        // (the back halves' counts are sums over them: with two, a share of the frame's cycles can reach 200 %)
+        ts_need += bh_cnt(bh_need); ts_alloc += bh_cnt(bh_alloc);
+        ts_bref += bh_cnt(bh_bref); ts_bref_free += bh_cnt(bh_bref_free); ts_bfill += bh_cnt(bh_bfill); ts_blq += bh_cnt(bh_blq);
+        for (int k = 0; k < TB_TNB; k++) ts_dist += bh_dist[k];
+        ts_jffull += bh_cnt(bh_jffull); ts_fldata += bh_cnt(bh_fldata); ts_cqfull += bh_cnt(bh_cqfull);
+        if (dut.u_tmu.st_ev[0]) ts_tmubusy++;
+        ts_job += bh_cnt(dut.u_tmu.t_take);
+        ts_fl += bh_cnt(bh_fl); ts_f4v += bh_cnt(bh_f4v); ts_f4wait += bh_cnt(bh_f4wait); ts_astall += bh_cnt(bh_astall);
+        ts_jfne += bh_cnt(bh_jfne);
+        if (dut.u_tmu.U_FRONT.f2_run) ts_f2++;
+        if (dut.u_tmu.U_FRONT.wf_full) ts_wffull++;
+        if (dut.u_tmu.U_FRONT.f1_v && !dut.u_tmu.U_FRONT.f1_ltok) ts_f1blk++;
+        if (dut.u_tmu.U_FRONT.rq_ne) ts_rq++;
         if (dut.tx_req && !dut.tx_ready) ts_rqfull++;
         if (dut.tx_req && dut.tx_ready) begin ts_req++; ts_t.push_back(cyc); end
         if (dut.tx_res_v) begin
@@ -584,15 +683,13 @@ module tb_b_render;
     longint tp_e4 = 0, tp_e5 = 0, tp_e6 = 0, tp_res = 0;
     longint tc_stage = 0, tc_wait = 0, tc_drain = 0, tc_n1 = 0, tc_n2 = 0, tc_n3 = 0, tc_n4 = 0;
     always @(posedge clk) if (ts_on && busy) begin
-        tp_rq  += 5'(dut.u_tmu.rq_t - dut.u_tmu.rq_h);
-        tp_f12 += dut.u_tmu.f1_v;
-        tp_wf  += 5'(dut.u_tmu.wf_t - dut.u_tmu.wf_r);
-        tp_f3  += 5'(dut.u_tmu.wf_r - dut.u_tmu.wf_h);
-        tp_f4  += dut.u_tmu.f4_v;
+        tp_rq  += 5'(dut.u_tmu.U_FRONT.rq_t - dut.u_tmu.U_FRONT.rq_h);
+        tp_f12 += dut.u_tmu.U_FRONT.f1_v;
+        tp_wf  += 5'(dut.u_tmu.U_FRONT.wf_t - dut.u_tmu.U_FRONT.wf_r);
+        tp_f3  += 5'(dut.u_tmu.U_FRONT.wf_r - dut.u_tmu.U_FRONT.wf_h);
+        tp_f4  += bh_cnt(bh_f4v);
         tp_tap += tp_e4 - tp_e5; tp_jf += tp_e5 - tp_e6; tp_out += tp_e6 - tp_res;
-        if (dut.u_tmu.f4_v && dut.u_tmu.t_take && dut.u_tmu.f4_lastjob) tp_e4++;
-        if (dut.u_tmu.jw_v && dut.u_tmu.jw_last && dut.u_tmu.jw_lastpix) tp_e5++;
-        if (dut.u_tmu.fl_rdy && dut.u_tmu.jq_res) tp_e6++;
+        tp_e4 += bh_cnt(bh_e4); tp_e5 += bh_cnt(bh_e5); tp_e6 += bh_cnt(bh_e6);
         if (dut.tx_res_v) tp_res++;
         tc_stage += tc_n1 - tc_n2; tc_wait += tc_n2 - tc_n3; tc_drain += tc_n3 - tc_n4;
         if (dut.u_fs.s_tex1) tc_n1++;
@@ -618,10 +715,16 @@ module tb_b_render;
                  100.0 * ts_tmubusy / ts_run, ts_job, 100.0 * ts_job / ts_fsbusy, real'(ts_job) / c_quads, ts_fl, 100.0 * ts_f4v / ts_run,
                  100.0 * ts_f4wait / ts_run, 100.0 * ts_astall / ts_run, 100.0 * ts_jfne / ts_run, 100.0 * ts_f2 / ts_run,
                  100.0 * ts_wffull / ts_run, 100.0 * ts_f1blk / ts_run, 100.0 * ts_rq / ts_run, 100.0 * ts_rqfull / ts_run);
-        $display("TMUSTAT requests %0d, results %0d, round trip avg %0.1f max %0d cycles; cache hits %0d misses %0d (%0.1f%%; merges onto prefetches %0d), prefetches %0d (dropped %0d), DDR reads %0d",
-                 ts_req, ts_res, real'(ts_lat) / (ts_res == 0 ? 1 : ts_res), ts_latmax, dut.u_tmu.U_CACHE.n_hit, dut.u_tmu.U_CACHE.n_miss,
-                 100.0 * dut.u_tmu.U_CACHE.n_miss / ((dut.u_tmu.U_CACHE.n_hit + dut.u_tmu.U_CACHE.n_miss) == 0 ? 1 : (dut.u_tmu.U_CACHE.n_hit + dut.u_tmu.U_CACHE.n_miss)),
-                 dut.u_tmu.U_CACHE.n_merge, dut.u_tmu.U_CACHE.n_pf, dut.u_tmu.U_CACHE.n_pfdrop, n_rd);
+        $display("TMUSTAT requests %0d, results %0d, round trip avg %0.1f max %0d cycles; cache hits %0d misses %0d (%0.1f%%; merges onto prefetches %0d, onto fetches in flight %0d), prefetches %0d (dropped %0d), DDR reads %0d, commands that changed their bank's row %0d (reads and writes, all ports)",
+                 ts_req, ts_res, real'(ts_lat) / (ts_res == 0 ? 1 : ts_res), ts_latmax, dut.u_tmu.U_CACHE.U_TC.n_hit, dut.u_tmu.U_CACHE.U_TC.n_miss,
+                 100.0 * dut.u_tmu.U_CACHE.U_TC.n_miss / ((dut.u_tmu.U_CACHE.U_TC.n_hit + dut.u_tmu.U_CACHE.U_TC.n_miss) == 0 ? 1 : (dut.u_tmu.U_CACHE.U_TC.n_hit + dut.u_tmu.U_CACHE.U_TC.n_miss)),
+                 dut.u_tmu.U_CACHE.U_TC.n_merge, dut.u_tmu.U_CACHE.U_TC.n_dmerge, dut.u_tmu.U_CACHE.U_TC.n_pf, dut.u_tmu.U_CACHE.U_TC.n_pfdrop, n_rd, n_rowsw);
+        if (TB_TNB > 1)
+            $display("TMUSTAT back halves %0d (their stage counts above are sums over them); a result waited for the other back half's %0d cycles",
+                     TB_TNB, ts_turn);
+        $display("TMUSTAT cache DDR side: lookups in flight %0.2f (16 = full %0.1f%% of cycles); a read waits for its command %0.1f%%; reads commanded and not back %0.2f (none %0.1f%%); the memory has a command queued %0.1f%% of cycles, its head waits for a row %0.1f%%",
+                 real'(ts_cq) / ts_run, 100.0 * ts_cq16 / ts_run, 100.0 * ts_mfw / ts_run, real'(ts_mfo) / ts_run, 100.0 * ts_mfo0 / ts_run,
+                 100.0 * mig.n_cbusy / ts_run, 100.0 * mig.n_chold / ts_run);
         $display("TMUSTAT A stage: a burst missing %0.1f%% of cycles, allocated %0.1f%% (%0d, %0.2f per job; %0.2f distinct bursts per job), blocked: entry referenced %0.1f%% (free entries elsewhere %0.1f%%), fill pending %0.1f%%, 16 lookups queued %0.1f%%; job FIFO full %0.1f%%; filter head waits for data %0.1f%%; cache refuses a lookup %0.1f%%",
                  100.0 * ts_need / ts_run, 100.0 * ts_alloc / ts_run, ts_alloc, real'(ts_alloc) / (ts_fl == 0 ? 1 : ts_fl), real'(ts_dist) / (ts_fl == 0 ? 1 : ts_fl),
                  100.0 * ts_bref / ts_run, 100.0 * ts_bref_free / ts_run, 100.0 * ts_bfill / ts_run,
@@ -637,20 +740,52 @@ module tb_b_render;
                      h[9], h[10], h[11], h[14], h[15], wf_pi, h[16], h[17], h[1], h[2], h[3], h[5], h[6], h[7]);
         end
     end
+    // ---- +TCTRACE_n: every lookup the texture cache takes, in order, one line each in tools/gen/tc_trace_n.txt (in
+    // the run directory): the burst address (hex), the back half that asked, the cycle. The input of a software model
+    // of the cache, and the order the back halves' lookups interleave in.
+    integer tct_fd = 0; longint tct_cyc = 0;
+    initial begin : tct
+        int n; string fn;
+        if ($value$plusargs("TCTRACE_%d", n)) begin $sformat(fn, "tools/gen/tc_trace_%0d.txt", n); tct_fd = $fopen(fn, "w"); end
+    end
+`ifdef TB_TMU2
+    wire tct_who = dut.u_tmu.U_CACHE.TWO.sel;
+`else
+    wire tct_who = 1'b0;
+`endif
+    always @(posedge clk) begin
+        tct_cyc <= tct_cyc + 1;
+        if (tct_fd != 0 && !rst && dut.u_tmu.U_CACHE.U_TC.a_go_d) $fdisplay(tct_fd, "%h %0d %0d", dut.u_tmu.U_CACHE.U_TC.lu_b, tct_who, tct_cyc);
+    end
+    // ... and in tools/gen/tc_out_n.txt what became of every lookup, as the cache's second stage decides it — "h" a
+    // hit, "p" merged onto a prefetch, "d" merged onto a fetch in flight, "m" a miss (a DDR read) — and every fill
+    // ("f"): the letter, the burst, the cycle
+    integer tco_fd = 0;
+    initial begin : tco
+        int n; string fn;
+        if ($value$plusargs("TCTRACE_%d", n)) begin $sformat(fn, "tools/gen/tc_out_%0d.txt", n); tco_fd = $fopen(fn, "w"); end
+    end
+    always @(posedge clk) if (tco_fd != 0 && !rst) begin
+        if (dut.u_tmu.U_CACHE.U_TC.b_dem)
+            $fdisplay(tco_fd, "%s %h %0d", dut.u_tmu.U_CACHE.U_TC.hit_any ? "h" : dut.u_tmu.U_CACHE.U_TC.b_pm_ok ? "p" : dut.u_tmu.U_CACHE.U_TC.b_dm_ok ? "d" : "m",
+                      dut.u_tmu.U_CACHE.U_TC.b_burst, tct_cyc);
+        if (dut.u_tmu.U_CACHE.U_TC.do_fill)
+            $fdisplay(tco_fd, "f %h %0d", dut.u_tmu.U_CACHE.U_TC.mfb[dut.u_tmu.U_CACHE.U_TC.mh], tct_cyc);
+    end
     // ---- +DSSTAT: where a draw-state load's cycles go: the wait for a
     // free bank, the bucket read, the uniforms, the program; loads, bank swaps (no load), program fetches skipped (the bank held it)
     bit ds_on; initial ds_on = $test$plusargs("DSSTAT");
     longint ds_wait = 0, ds_read = 0, ds_uni = 0, ds_prog = 0, ds_loads = 0, ds_swaps = 0, ds_pfetch = 0;
     reg [4:0] ds_prev = 0;
     always @(posedge clk) if (ds_on && !rst) begin
-        if (dut.ms == dut.M_DSWAIT) ds_wait++;
-        if (dut.ms == dut.M_DSREAD) ds_read++;
-        if (dut.ms == dut.M_UNI) ds_uni++;
-        if (dut.ms == dut.M_PROG) ds_prog++;
-        if (dut.ms == dut.M_DSWAIT && ds_prev != dut.M_DSWAIT) ds_loads++;
-        if (dut.ms == dut.M_PROG && ds_prev != dut.M_PROG) ds_pfetch++;
-        if (dut.ms == dut.M_ITEM && dut.sb_valid && !dut.quad_blk && dut.bk_swap) ds_swaps++;
-        ds_prev <= dut.ms;
+        if (dut.u_seq.ms == dut.u_seq.M_DSWAIT) ds_wait++;
+        if (dut.u_seq.ms == dut.u_seq.M_DSREAD) ds_read++;
+        if (dut.u_seq.ms == dut.u_seq.M_UNI) ds_uni++;
+        if (dut.u_seq.ms == dut.u_seq.M_PROG) ds_prog++;
+        if (dut.u_seq.ms == dut.u_seq.M_DSWAIT && ds_prev != dut.u_seq.M_DSWAIT) ds_loads++;
+        if (dut.u_seq.ms == dut.u_seq.M_PROG && ds_prev != dut.u_seq.M_PROG) ds_pfetch++;
+        if (dut.u_seq.ms == dut.u_seq.M_ITEM && dut.u_seq.sb_valid && !dut.quad_blk && dut.u_seq.bk_swap) ds_swaps++;
+        ds_prev <= dut.u_seq.ms;
     end
     final if (ds_on) begin
         $display("DSSTAT %0d draw-state loads (%0d bank swaps without a load), %0d program fetches; cycles: wait for a free bank %0d, bucket %0d, uniforms %0d, program %0d = %0d total (%0.0f per load, %0.1f%% of the frame)",
@@ -660,9 +795,9 @@ module tb_b_render;
     // progress / deadlock diagnosis
 `ifdef DBG
     always @(posedge clk) begin
-        if (dut.ms == dut.M_DSREAD && dut.rf_nonempty && !dut.fe_go)
+        if (dut.u_seq.ms == dut.u_seq.M_DSREAD && dut.rf_nonempty && !dut.fe_go)
             $display("  [%0d] DSREAD i %0d head %h", cyc, dut.ds_i, dut.rf_head);
-        if (dut.fe_go) $display("  [%0d] fetch %h n %0d (ms %0d)", cyc, dut.fe_a, dut.fe_n, dut.ms);
+        if (dut.fe_go) $display("  [%0d] fetch %h n %0d (ms %0d)", cyc, dut.fe_a, dut.fe_n, dut.u_seq.ms);
         if (r0_en && r0_rdy) $display("  [%0d] R0 read %h", cyc, r0_a);
     end
 `endif
@@ -673,23 +808,23 @@ module tb_b_render;
         cyc++;
         if (cyc % 20000 == 0 || cyc == cyc_max)
             $display("  [%0d] ms %0d ls %0d q_live %0d qf %0d qs_infl %0d eq %0d pi %b beats left %0d quads %0d tris %0d fe %0d/%0d/%0d fs_idle %b rop_st %0d",
-                cyc, dut.ms, dut.ls, dut.q_live, dut.qf_cnt, dut.qs_infl, dut.eq_cnt, dut.pi_run, beats.size(), c_quads,
-                c_tris, dut.fe_iss, dut.fe_pop, dut.fe_tot, dut.fs_idle, dut.u_rop.st);
+                cyc, dut.u_seq.ms, dut.u_ln.ls, dut.u_lv.q_live, dut.qf_cnt, dut.qs_infl, dut.u_eq.eq_cnt, dut.pi_run, beats.size(), c_quads,
+                c_tris, dut.u_fe.fe_iss, dut.u_fe.fe_pop, dut.u_fe.fe_tot, dut.fs_idle, dut.u_rop.u_band.st);
         if (cyc % 20000 == 0 || cyc == cyc_max)
             $display("      fs busy %b fin %b rp %0d ap %0d lq %0d bs %0d | tex_req %b rdy %b live %0d | bq_v %b br_v %b br_rdy %b | prog %h len %0d ok %b draw %0d",
-                dut.u_fs.busy_v, dut.u_fs.fin_v, dut.u_fs.rp, dut.u_fs.ap, dut.lq, dut.bs, dut.tx_req, dut.tx_ready,
-                dut.u_fs.tex_live, dut.bq_v, dut.br_valid, dut.br_ready, dut.ld_prog, dut.ld_plen, dut.prog_ok, dut.active_draw);
+                dut.u_fs.busy_v, dut.u_fs.fin_v, dut.u_fs.rp, dut.u_fs.ap, dut.u_ln.lq, dut.u_be.bs, dut.tx_req, dut.tx_ready,
+                dut.u_fs.tex_live, dut.u_be.bq_v, dut.u_be.br_valid, dut.u_be.br_ready, dut.u_seq.ld_prog, dut.u_seq.ld_plen, dut.u_seq.prog_ok, dut.u_seq.active_draw);
         if (cyc == cyc_max) begin $display("TB_FAIL tb_b_render: TIMEOUT"); $finish; end
     end
     // stall detector: no quad collected for 200 000 cycles while the frame runs -> the peek / launch / back-end state, fail
     int stall_q = -1, stall_n = 0;
     always @(posedge clk) begin
-        if (dut.ms == dut.M_IDLE || c_quads != stall_q) begin stall_q = c_quads; stall_n = 0; end
+        if (dut.u_seq.ms == dut.u_seq.M_IDLE || c_quads != stall_q) begin stall_q = c_quads; stall_n = 0; end
         else if (++stall_n == 200000) begin
             $display("  STALL: qf_rp %0d eq_pp %0d qf_wp %0d cnt %0d | pk_row %b eq_ne %b ez_elig %b pk_block %b l_req %b e_req %b bm %0d rs_slot %0d eq slot %0d nx_ok %b | eq %0d head vd %b lv %b ez %b | pd %b%b%b pk_acc %b | ls %0d lq %0d bs %0d bq_v %b bl %b br_v %b br_rdy %b rop_hold %b",
-                dut.qf_rp, dut.eq_pp, dut.qf_wp, dut.qf_cnt, dut.pk_row, dut.ep_ne, dut.ez_elig, dut.pk_block, dut.l_req, dut.e_req,
-                dut.bm, dut.rs_slot, dut.ep_slot, dut.nx_ok, dut.eq_cnt, dut.eq_vd[dut.eq_h], dut.eq_lv[dut.eq_h], dut.qf_ez[dut.qh], dut.pd1_v, dut.pd2_v, dut.pd3_v,
-                dut.pk_acc, dut.ls, dut.lq, dut.bs, dut.bq_v, dut.bl, dut.br_valid, dut.br_ready, dut.rop_hold);
+                dut.u_ln.qf_rp, dut.u_eq.eq_pp, dut.u_ln.qf_wp, dut.qf_cnt, dut.u_ln.pk_row, dut.u_eq.ep_ne, dut.u_eq.ez_elig, dut.pk_block, dut.l_req, dut.e_req,
+                dut.u_bd.bm, dut.rs_slot, dut.u_eq.ep_slot, dut.nx_ok, dut.u_eq.eq_cnt, dut.u_eq.eq_vd[dut.u_eq.eq_h], dut.u_eq.eq_lv[dut.u_eq.eq_h], dut.u_ln.qf_ez[dut.u_ln.qh], dut.u_pk.pd1_v, dut.u_pk.pd2_v, dut.pd3_v,
+                dut.u_ln.pk_acc, dut.u_ln.ls, dut.u_ln.lq, dut.u_be.bs, dut.u_be.bq_v, dut.u_be.bl, dut.u_be.br_valid, dut.u_be.br_ready, dut.u_be.rop_hold);
             $display("TB_FAIL tb_b_render: STALL"); $finish;
         end
     end

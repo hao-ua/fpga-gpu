@@ -45,6 +45,10 @@ module img_geom (
     reg  [15:0] pk;
     reg  [29:0] sz;
     reg  [31:0] chain, off_l, stride, slice;
+    reg  [31:0] lstep;                              // what a layer adds to the offset: the slice of a 3D image's level, else
+                                                    // the stride — registered with the stride so G_LAYER's multiply has no
+                                                    // mux in front of it
+    wire [31:0] stride_n = (chain + 32'd31) & ~32'd31;
     wire [12:0] wk1 = (wk > 13'd1) ? (wk >> 1) : 13'd1;
     wire [12:0] hk1 = (hk > 13'd1) ? (hk >> 1) : 13'd1;
     wire [7:0]  dk1 = (dk > 8'd1) ? (dk >> 1) : 8'd1;
@@ -76,9 +80,9 @@ module img_geom (
                 pk <= {3'b000, wk1} << bl;
                 gs <= (k + 4'd1 == nlev) ? G_STRIDE : G_MUL;
             end
-            G_STRIDE: begin stride <= (chain + 32'd31) & ~32'd31; gs <= G_LAYER; end
+            G_STRIDE: begin stride <= stride_n; lstep <= v3 ? slice : stride_n; gs <= G_LAYER; end
             G_LAYER: begin
-                off <= off_l + lay * (v3 ? slice : stride);
+                off <= off_l + lay * lstep;
                 total <= ({32'h0, nlm} * {8'h0, stride}) << slog;
                 done <= 1'b1; gs <= G_IDLE;
             end

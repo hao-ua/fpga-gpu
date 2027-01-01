@@ -24,6 +24,7 @@
 #define EVENT_RING 1024
 #define ERROR_RING 64
 #define READ_REQS 8
+#define HOLD_MAX 65536                  /* bytes of draw commands g2_hold keeps back: beyond it they go */
 #ifndef SIO_UDP_CONNRESET
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
 #endif
@@ -64,6 +65,10 @@ struct g2_board {
     int batch_open;
     uint32_t batch_count, batch_size;
     uint8_t batch[G2_BATCH_MAX];
+    /* the draw commands g2_hold keeps back, as the batch's sub-messages, in order */
+    int hold_on;
+    uint32_t hold_size;
+    uint8_t hold[HOLD_MAX];
 
     /* receive state */
     ev_entry events[EVENT_RING];            /* newest overwrites the oldest: nobody waits on events that old */
@@ -426,28 +431,67 @@ static int flush_batch(g2_board *b, double timeout)
     return 0;
 }
 
+/* what g2_hold kept back goes into the batch, in its order */
+static int release_hold(g2_board *b, double timeout)
+{
+    uint32_t at = 0, size = b->hold_size;
+    b->hold_size = 0;
+    while (at < size) {
+        const uint8_t *s = b->hold + at;
+        uint32_t n = 4 + (((s[2] | (uint32_t)s[3] << 8) + 3) & ~3u);
+        if (b->batch_size + n > G2_BATCH_MAX && flush_batch(b, timeout) < 0) return -1;
+        memcpy(b->batch + b->batch_size, s, n);
+        b->batch_size += n;
+        b->batch_count++;
+        b->c.n_batched++;
+        at += n;
+    }
+    return 0;
+}
+
+static int flush_all(g2_board *b, double timeout) { return release_hold(b, timeout) < 0 ? -1 : flush_batch(b, timeout); }
+
 static int is_b_event_type(uint8_t typ)
 {
     return typ == G2_T_FENCE || typ == G2_T_PRESENT || typ == G2_T_SET_MODE || typ == G2_T_MEMTEST;
+}
+
+/* the commands that make up a draw: none of them answers with an EVENT, so nobody needs their reference */
+static int is_draw_type(uint8_t typ) { return typ >= G2_T_DRAW_STATE && typ <= G2_T_DRAW; }
+
+/* one sub-message of n bytes: {type, flags 0, body bytes}, the body, zeros up to a word */
+static void put_sub(uint8_t *at, size_t n, uint8_t type, const void *hdr, size_t hlen, const void *data, size_t dlen)
+{
+    pk k = { at };
+    p8(&k, type); p8(&k, 0); p16(&k, (uint32_t)(hlen + dlen));
+    if (hlen) memcpy(k.p, hdr, hlen);
+    if (dlen) memcpy(k.p + hlen, data, dlen);
+    memset(k.p + hlen + dlen, 0, n - 4 - hlen - dlen);
 }
 
 g2_ref g2_send_seq2(g2_board *b, uint8_t type, const void *hdr, size_t hlen, const void *data, size_t dlen)
 {
     g2_ref ref = { 0, 0 };
     size_t len = hlen + dlen;
+    if (b->hold_on && type != G2_T_WRITE_BUFFER) {
+        size_t n = 4 + ((len + 3) & ~(size_t)3);
+        if (is_draw_type(type) && n <= G2_BATCH_MAX) {
+            if (b->hold_size + n > HOLD_MAX && release_hold(b, 10.0) < 0) return ref;
+            put_sub(b->hold + b->hold_size, n, type, hdr, hlen, data, dlen);
+            b->hold_size += (uint32_t)n;
+            ref.seq = b->next_seq;                              /* taken, not yet in a datagram: not the one it will go in */
+            return ref;
+        }
+        if (release_hold(b, 10.0) < 0) return ref;              /* any other command keeps its place behind them */
+    }
     if (b->batch_open) {
         if (!is_b_event_type(type) || b->b_sub_index) {
             size_t n = 4 + ((len + 3) & ~(size_t)3);
             if (n <= G2_BATCH_MAX) {
-                pk k;
                 if (b->batch_size + n > G2_BATCH_MAX && flush_batch(b, 10.0) < 0) return ref;
                 /* the batch datagram takes next_seq when it is sent: nothing else sends before that (see g2_wait_event) */
                 ref.seq = b->next_seq; ref.idx = b->batch_count;
-                k.p = b->batch + b->batch_size;
-                p8(&k, type); p8(&k, 0); p16(&k, (uint32_t)len);
-                if (hlen) memcpy(k.p, hdr, hlen);
-                if (dlen) memcpy(k.p + hlen, data, dlen);
-                memset(k.p + len, 0, n - 4 - len);
+                put_sub(b->batch + b->batch_size, n, type, hdr, hlen, data, dlen);
                 b->batch_size += (uint32_t)n;
                 b->batch_count++;
                 b->c.n_batched++;
@@ -472,17 +516,21 @@ int g2_batch_begin(g2_board *b)
 
 int g2_batch_end(g2_board *b)
 {
-    int r = flush_batch(b, 10.0);
+    int r = flush_all(b, 10.0);
     b->batch_open = 0;
+    b->hold_on = 0;
     return r;
 }
 
-int g2_batch_flush(g2_board *b) { return flush_batch(b, 10.0); }
+int g2_batch_flush(g2_board *b) { return flush_all(b, 10.0); }
+
+void g2_hold(g2_board *b) { if (b->batch_open) b->hold_on = 1; }
+int g2_hold_release(g2_board *b) { return release_hold(b, 10.0); }
 
 int g2_wait_acked(g2_board *b, double timeout)
 {
     double t0;
-    if (flush_batch(b, timeout) < 0) return -1;
+    if (flush_all(b, timeout) < 0) return -1;
     if (b->rec) return 0;
     t0 = now_s();
     AcquireSRWLockExclusive(&b->lock);
@@ -822,12 +870,24 @@ int g2_check_boards(g2_board *b, int min_a_build)
     uint32_t st[G2_ST_WORDS];
     if (g2_status(b, st, NULL) < 0) return -1;
     if (st[G2_ST_LAYOUT] < 7) { fail(b, "STATUS layout %u: the boards run bitstreams older than A 57 / B 55", st[G2_ST_LAYOUT]); return -1; }
-    if ((int)st[G2_ST_BUILD] < min_a_build) { fail(b, "board A build %u, need %d", st[G2_ST_BUILD], min_a_build); return -1; }
+    if (!G2_A_FLAG_ONE_MEM(st[G2_ST_FLAGS]) && (int)st[G2_ST_BUILD] < min_a_build) { fail(b, "board A build %u, need %d", st[G2_ST_BUILD], min_a_build); return -1; }
     if (!G2_LINK_TRAINED(st[G2_ST_LINK_FLAGS]) || !G2_LINK_B_ALIVE(st[G2_ST_LINK_FLAGS])) {
         fail(b, "the board link is not up / B is not alive");
         return -1;
     }
     return 0;
+}
+
+int g2_heaps(g2_board *b, uint32_t a[2], uint32_t bb[2])
+{
+    uint32_t st[G2_ST_WORDS];
+    a[0] = G2_HEAP_A; a[1] = G2_HEAP_A_END;
+    bb[0] = G2_HEAP_B; bb[1] = G2_HEAP_B_END;
+    if (g2_last_status(b, st) < 0 && g2_status(b, st, NULL) < 0) return 0;
+    if (!G2_A_FLAG_ONE_MEM(st[G2_ST_FLAGS]) || st[G2_ST_HEAP_LO] >= st[G2_ST_HEAP_HI]) return 0;
+    a[0] = bb[0] = st[G2_ST_HEAP_LO];
+    a[1] = bb[1] = st[G2_ST_HEAP_HI];
+    return 1;
 }
 
 static int local_msg(g2_board *b, uint8_t typ, const void *body, size_t len, uint32_t *w3)

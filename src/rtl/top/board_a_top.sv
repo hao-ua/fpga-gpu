@@ -1,15 +1,24 @@
 // board_a_top — PA200T-Starlite board A (Ethernet host link + board link role A):
 // Ethernet 100/1000 + DDR3 + host protocol + board link to B.
-//   200 MHz oscillator -> gpu_clk_mig (DDR3 MIG, clk_sys = ui_clk 100 MHz, clk_idelay 200 MHz, which also
+//   200 MHz oscillator -> gpu_clk_mig (DDR3 MIG, clk_sys = ui_clk = OC_MHZ, clk_idelay 200 MHz, which also
 //   feeds the link transmit MMCM)
 //   board_a_core: eth_stack, protocol engine, DDR ingress queue, dispatcher, transfer engine, link.
 // LEDs: led[0] = DDR calibrated, led[1] = Ethernet link up.
 `default_nettype none
 module board_a_top #(
     parameter [31:0] BUILD_ID       = 32'd0,
-    parameter int    IDELAY_DEFAULT = 19,      // measured working point on board A at 1000 Mbit/s:
-    parameter int    RXDLY_DEFAULT  = 1,       // PHY RX delay on, tap 19 = centre of the error-free taps 7..31
-    parameter int    OC_MHZ         = 100      // clk_sys = MIG ui_clk in MHz (DDR rate 8 x this); 100 = the generated MIG IP
+    parameter int    IDELAY_DEFAULT = 19,      // the RGMII receive IDELAY tap after reset: the centre of the error-free
+                                               // window at 1000 Mbit/s with the PHY's receive delay on (taps 7..31)
+    parameter int    RXDLY_DEFAULT  = 1,       // the PHY's receive clock delay after reset
+    parameter int    OC_MHZ         = 100,     // clk_sys = MIG ui_clk in MHz (DDR rate 8 x this); 100 = the generated MIG IP
+    // the vertex core's attached parts (board_a_core VS_NL .. VS_INT_DIV): lanes per warp, quarter-rate units per kind
+    // (-1 = one per four lanes, 0 = none), the integer divider
+    parameter int    VS_NL          = 16,
+    parameter int    VS_NSFU        = -1,
+    parameter int    VS_NSC         = -1,
+    parameter int    VS_NCVT        = -1,
+    parameter int    VS_NINT        = -1,
+    parameter int    VS_INT_DIV     = 1
 )(
     input  wire        sys_clk_p, sys_clk_n,
     input  wire        rst_btn_n,
@@ -52,7 +61,8 @@ module board_a_top #(
     IOBUF u_mdio (.IO(eth_mdio), .I(mdio_o), .T(~mdio_oe), .O(mdio_i));
 
     board_a_core #(.BUILD_ID(BUILD_ID), .IDELAY_DEFAULT(IDELAY_DEFAULT[4:0]), .RXDLY_DEFAULT(RXDLY_DEFAULT[0]),
-                   .CLK_HZ(OC_MHZ * 1_000_000)) u_core (
+                   .CLK_HZ(OC_MHZ * 1_000_000), .VS_NL(VS_NL), .VS_NSFU(VS_NSFU), .VS_NSC(VS_NSC), .VS_NCVT(VS_NCVT),
+                   .VS_NINT(VS_NINT), .VS_INT_DIV(VS_INT_DIV != 0)) u_core (
         .clk_sys(clk_sys), .rst_sys(rst_sys), .calib_done(calib_done), .clk_idelay(clk_idelay),
         .rgmii_rxc(rgmii_rxc), .rgmii_rx_ctl(rgmii_rx_ctl), .rgmii_rxd(rgmii_rxd),
         .rgmii_txc(rgmii_txc), .rgmii_tx_ctl(rgmii_tx_ctl), .rgmii_txd(rgmii_txd),

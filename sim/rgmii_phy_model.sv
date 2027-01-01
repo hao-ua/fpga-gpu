@@ -8,8 +8,10 @@
 //  * MDIO slave (Clause 22) with the RTL8211F page register 0x1f; PHYSR = page 0xa43 reg 0x1a is
 //    driven by `physr`; PHY ID regs 2/3 = 0x001C / 0xC916; other registers are plain storage. Every
 //    write is logged in `wlog` as {page, reg, data}.
+//    PHY_E = 1, RTL8211E-like: PHYSR = page 0 reg 0x11 (link bit 10, duplex bit 13, speed bits 15:14), PHY ID reg 3 =
+//    0xC915.
 `default_nettype none
-module rgmii_phy_model #(parameter [4:0] PHYAD = 5'd1) (
+module rgmii_phy_model #(parameter [4:0] PHYAD = 5'd1, parameter bit PHY_E = 1'b0) (
     input  wire       giga,
     output reg        rgmii_rxc,
     output reg        rgmii_rx_ctl,
@@ -100,7 +102,11 @@ module rgmii_phy_model #(parameter [4:0] PHYAD = 5'd1) (
     function automatic bit [15:0] rdreg(input bit [4:0] r);
         if (r == 5'h1f) return page;
         if (r == 5'h02) return 16'h001C;
-        if (r == 5'h03) return 16'hC916;
+        if (r == 5'h03) return PHY_E ? 16'hC915 : 16'hC916;
+        if (PHY_E) begin
+            if (r == 5'h11 && page == 16'h0000) return physr;
+            if (r == 5'h01) return {13'h0, physr[10], 2'b0} | 16'h7949;
+        end
         if (r == 5'h1a && page == 16'h0a43) return physr;
         if (r == 5'h01) return {13'h0, physr[2], 2'b0} | 16'h7949;
         return regs.exists({page, r}) ? regs[{page, r}] : 16'h0;

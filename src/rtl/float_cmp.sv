@@ -14,7 +14,9 @@ module float_cmp #(
     input  wire [EXP_W+MAN_W:0] a,
     input  wire [EXP_W+MAN_W:0] b,
     output reg                  out_valid,
-    output reg  [EXP_W+MAN_W:0] result
+    // the constants 1.0 / 0.0 of the set-compares through the D input: as a set / reset of these registers the
+    // compare's carry chain would end at a control pin, whose route and setup are longer than a LUT's
+    (* extract_reset = "no" *) output reg [EXP_W+MAN_W:0] result
 );
     localparam int W     = 1 + EXP_W + MAN_W;
     localparam int INF_E = (1 << EXP_W) - 1;

@@ -2,7 +2,7 @@
 // (tools/b_jtag.tcl) can send commands to the board without UART or Ethernet.
 // A command is one DR scan of exactly W + 16 bits (LSB first): {SIG[15:0], command[W-1:0]}. It is accepted at
 // Update-DR only when the scan had exactly that length and carried the signature, because hw_server scans every
-// USER chain while it looks for debug cores (seen on hardware: 275 such scans while programming). An accepted
+// USER chain while it looks for debug cores. An accepted
 // command is handed to the clk domain as a one-cycle cmd_valid with cmd_data (toggle handshake; the value only
 // changes at the next accepted scan, microseconds later). Capture-DR loads the last accepted scan, so every
 // scan also reads back the previous command.

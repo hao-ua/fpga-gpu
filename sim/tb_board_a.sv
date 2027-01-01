@@ -234,8 +234,8 @@ module tb_board_a;
     bit only3d = 0, mon = 0, nobatch = 0;
     task automatic diag(input string why);
         $display("DIAG %s @%0t: dispatcher st %0d g_busy %b geom tris %0d | feed st %0d i %0d | asm st %0d | setup st %0d | binner busy %b clearing %b | loader st %0d | ring used %0d q_valid %b | sent_q %0d next_seq %0d ack_exp %0d flags %h resends %0d acks %0d | cmds %0d errs %0d last %h",
-                 why, $time, dut.u_disp.st, dut.g_busy, dut.u_geom.tri_count, dut.u_geom.u_vtx.u_feed.ist, dut.u_geom.u_vtx.u_feed.i, dut.u_geom.u_vtx.u_asm.st,
-                 dut.u_geom.u_set.st, dut.u_geom.b_busy, dut.u_geom.clearing, dut.u_geom.ld_st, dut.q_used, dut.qo_v, sent_q.size(), next_seq, ack_exp, ack_flags,
+                 why, $time, dut.u_disp.u_seq.st, dut.g_busy, dut.u_geom.tri_count, dut.u_geom.u_vtx.u_feed.u_iss.ist, dut.u_geom.u_vtx.u_feed.u_iss.i, dut.u_geom.u_vtx.u_asm.st,
+                 dut.u_geom.u_set.u_front.st, dut.u_geom.b_busy, dut.u_geom.clearing, dut.u_geom.u_ld.ld_st, dut.q_used, dut.qo_v, sent_q.size(), next_seq, ack_exp, ack_flags,
                  n_resend, n_ack, dut.c_cmds, dut.c_errs, dut.last_err);
         $display("DIAG proto: ps %0d exp_seq %0d acc %0d full %0d dup %0d gap %0d bad %0d nak_t %0d unacked %0d pf_v %b rem %0d | xfer xs %0d busy %b | sin_full %b in_ready %b",
                  dut.u_proto.ps, dut.u_proto.exp_seq, dut.u_proto.c_acc, dut.u_proto.c_full, dut.u_proto.c_dup, dut.u_proto.c_gap, dut.u_proto.c_bad,
@@ -460,18 +460,18 @@ module tb_board_a;
             ev_trace = 1;
             send_seq(T_MEMTEST, {8'd0, 8'd0, 8'd0, 8'd0, le32(32'h1200_0000), le32(32'h0004_0000), le32(32'h2468), le32(3)}, smt);
             send_seq(T_FENCE, le32(95), s95); send_seq(T_FENCE, le32(96), s96);
-            // fb_dispatch_a's dst_t: D_HDR = 0 ... D_MTWAIT = 8 (an enum constant is not reachable hierarchically in xsim)
-            t = 0; while (dut.u_disp.st != 8 && t < 2_000_000) begin @(posedge clk); t++; end
-            if (dut.u_disp.st != 8) fail("memtest never reached D_MTWAIT");
-            $display("INFO_TB rr: memtest running (st %0d) at %0t, ring used %0d: forcing the abort flag", dut.u_disp.st, $time, dut.q_used);
-            force dut.u_disp.rerr_pend = 1'b1; force dut.u_disp.r_seq = smt; force dut.u_disp.r_idx = 8'd0; force dut.u_disp.rerr_rt = 32'd12345;
-            t = 0; while (dut.u_disp.st != 0 && t < 2_000_000) begin @(posedge clk); t++; end   // the memtest's event sent, back at D_HDR
+            // the dispatcher's sequencer (da_seq), its dst_t: D_HDR = 0 ... D_MTWAIT = 8 (an enum constant is not reachable hierarchically in xsim)
+            t = 0; while (dut.u_disp.u_seq.st != 8 && t < 2_000_000) begin @(posedge clk); t++; end
+            if (dut.u_disp.u_seq.st != 8) fail("memtest never reached D_MTWAIT");
+            $display("INFO_TB rr: memtest running (st %0d) at %0t, ring used %0d: forcing the abort flag", dut.u_disp.u_seq.st, $time, dut.q_used);
+            force dut.u_disp.u_rmon.rerr_pend = 1'b1; force dut.u_disp.u_rmon.r_seq = smt; force dut.u_disp.u_rmon.r_idx = 8'd0; force dut.u_disp.u_rmon.rerr_rt = 32'd12345;
+            t = 0; while (dut.u_disp.u_seq.st != 0 && t < 2_000_000) begin @(posedge clk); t++; end   // the memtest's event sent, back at D_HDR
             @(posedge clk);                                                                       // the branch has taken the flag
             // a released variable keeps the forced value until its next assignment: force it back to 0 first (else the
             // branch fires again at the next D_HDR and reports a second abort)
-            force dut.u_disp.rerr_pend = 1'b0; @(posedge clk);
-            release dut.u_disp.rerr_pend; release dut.u_disp.r_seq; release dut.u_disp.r_idx; release dut.u_disp.rerr_rt;
-            $display("INFO_TB rr: released at %0t (st %0d)", $time, dut.u_disp.st);
+            force dut.u_disp.u_rmon.rerr_pend = 1'b0; @(posedge clk);
+            release dut.u_disp.u_rmon.rerr_pend; release dut.u_disp.u_rmon.r_seq; release dut.u_disp.u_rmon.r_idx; release dut.u_disp.u_rmon.rerr_rt;
+            $display("INFO_TB rr: released at %0t (st %0d)", $time, dut.u_disp.u_seq.st);
             expect_event(smt, EV_MEMTEST, 0, 1, 20000);
             expect_event(smt, EV_ERROR, ERR_RENDER, 1, 20000);
             expect_event(s95, EV_FENCE, 95, 1, 20000);
@@ -593,6 +593,20 @@ module tb_board_a;
         if (st_w[5] == 0 || st_w[12] == 0 || st_w[17] == 0) fail("Ethernet counters in STATUS are zero");
         if (!only3d && st_w[29] != 8) fail($sformatf("command error count %0d (exp 8)", st_w[29]));
         if (!only3d && st_w[23] == 0) fail("FULL path never exercised");
+        // the setup profile and the DDR controller's counters (the STATUS reply's last 26 words): with the geometry idle the
+        // reply holds the counters as they stand, and the 3D section's draw and the memory traffic have moved them
+        begin : SU
+            int bad; string s; bad = 0; s = "";
+            for (int k = STATUS_WORDS - 26; k < STATUS_WORDS; k++) begin
+                if (st_w[k] !== dut.u_stat.sw[k]) bad++;
+                s = {s, $sformatf(" %0d", st_w[k])};
+            end
+            $display("INFO_TB setup profile (geometry busy %0d cycles):%s", st_w[96], s);
+            if (bad != 0) fail($sformatf("%0d setup profile words of the STATUS reply differ from the counters", bad));
+            if (st_w[STATUS_WORDS - 26 + 7] == 0 || st_w[STATUS_WORDS - 26 + 10] == 0) fail("the back's profile counters never moved");
+            if (st_w[STATUS_WORDS - 3] == 0 || st_w[STATUS_WORDS - 1] == 0) fail("the DDR controller's counters never moved");
+            if (st_w[STATUS_WORDS - 26 + 7] > st_w[96]) fail("the back busy longer than the geometry side");
+        end
         errs += mig_err;
         if (errs == 0) $display("TB_PASS tb_board_a");
         else           $display("TB_FAIL tb_board_a errors=%0d", errs);

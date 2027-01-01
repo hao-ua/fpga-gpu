@@ -3661,7 +3661,7 @@ def copy_prop(lines):
 
 # ---- block-local copy forwarding + dead stores (forward=True: the host libraries, tools default to False). A mutable
 # local is defined more than once, which copy_prop leaves alone, and a translated Direct3D shader is nothing but those:
-# 35 of the 63 instructions of NFS HP2's main vertex shader were MOVs. Both passes work per component inside a basic
+# without these passes more than half of its instructions can be MOVs. Both work per component inside a basic
 # block; inside one every instruction runs under the same lanes, which is what makes either of them legal.
 _BLOCK_END = {'IF','ELSE','ENDIF','BRP','BRA','LOOP','ENDL','BREAK','CONT','SETP','DISCARD','END'}
 # The readers a copy with a modifier may reach: the float ops, compares and stores, whose operands go through the modifier field

@@ -4,6 +4,9 @@
 //   UDP to port 5000 -> payload FIFO (descriptor + payload, byte exact), bad FCS / bad IP checksum /
 //   other port / RX_ER -> dropped and counted, reply FIFO -> UDP frame (headers, checksum, FCS),
 //   20 back-to-back 1400-byte datagrams, host PHY register read, counter snapshot.
+// Compiled with TB_PHY_E: the RTL8211E variant of the management (its init writes, its PHYSR, a host request for an
+// extension page).
+// Compiled with TB_SMALL: the one-chip core's buffer sizes (frames up to 1 522 bytes).
 // Prints TB_PASS / TB_FAIL.
 `default_nettype none
 module tb_eth;
@@ -20,23 +23,36 @@ module tb_eth;
     wire rxc, rx_ctl, txc, tx_ctl, phy_rstn, mdc, mdio_o, mdio_oe; wire [3:0] rxd, txd;
     tri1 mdio;
     assign mdio = mdio_oe ? mdio_o : 1'bz;
-    rgmii_phy_model u_phy (.giga(giga), .rgmii_rxc(rxc), .rgmii_rx_ctl(rx_ctl), .rgmii_rxd(rxd),
+`ifdef TB_PHY_E
+    localparam bit PHY_E = 1'b1;
+`else
+    localparam bit PHY_E = 1'b0;
+`endif
+    // PHYSR with the link up, full duplex, at 1000 / 100 Mbit/s
+    localparam [15:0] PHYSR_1000 = PHY_E ? 16'hAC00 : 16'h002C, PHYSR_100 = PHY_E ? 16'h6C00 : 16'h001C;
+    rgmii_phy_model #(.PHY_E(PHY_E)) u_phy (.giga(giga), .rgmii_rxc(rxc), .rgmii_rx_ctl(rx_ctl), .rgmii_rxd(rxd),
         .rgmii_txc(txc), .rgmii_tx_ctl(tx_ctl), .rgmii_txd(txd), .mdc(mdc), .mdio(mdio), .physr(physr));
 
+`ifdef TB_SMALL
+    localparam int PFA = 10, RFA = 10, RXA = 13, TXA = 12, MAXF = 1522;
+`else
+    localparam int PFA = 12, RFA = 11, RXA = 15, TXA = 13, MAXF = 9022;
+`endif
     wire        pf_v; wire [35:0] pf_d; reg pf_ren = 0;
-    reg         rf_wen = 0; reg [35:0] rf_wd; wire [11:0] rf_wcount;
+    reg         rf_wen = 0; reg [35:0] rf_wd; wire [RFA:0] rf_wcount;
     reg         phy_req = 0; wire phy_resp; wire [15:0] phy_rd;
+    reg  [15:0] req_page = 16'h0000; reg [4:0] req_reg = 5'h02;
     wire        init_done, link_up, duplex; wire [1:0] speed; wire [15:0] physr_o, bmsr_o; wire [31:0] polls;
     wire [32*14-1:0] cnt; wire [31:0] age;
     eth_stack #(.MY_MAC(BMAC), .FALLBACK_IP(BIP), .DHCP(1'b0), .SNAP_CYCLES(2000), .MDIO_RST_MS(1), .MDIO_WAIT_MS(1),
-                .MDIO_POLL_US(100)) dut (
+                .PF_AW(PFA), .RF_AW(RFA), .RING_AW(RXA), .TXR_AW(TXA), .MAX_FRAME(MAXF), .MDIO_POLL_US(100), .PHY_E(PHY_E)) dut (
         .clk_sys(clk), .rst_sys(rst), .clk_idelay(clk200),
         .rgmii_rxc(rxc), .rgmii_rx_ctl(rx_ctl), .rgmii_rxd(rxd), .rgmii_txc(txc), .rgmii_tx_ctl(tx_ctl),
         .rgmii_txd(txd), .phy_rstn(phy_rstn), .mdc(mdc), .mdio_o(mdio_o), .mdio_oe(mdio_oe), .mdio_i(mdio),
         .pf_rvalid(pf_v), .pf_rdata(pf_d), .pf_ren(pf_ren),
         .rf_wen(rf_wen), .rf_wdata(rf_wd), .rf_wcount(rf_wcount),
         .dly_ld(1'b0), .dly_val(5'd0), .phyad(5'd1), .rxdly(1'b0), .adv1000(1'b1), .reinit(1'b0),
-        .phy_req(phy_req), .phy_req_wr(1'b0), .phy_req_page(16'h0000), .phy_req_reg(5'h02),
+        .phy_req(phy_req), .phy_req_wr(1'b0), .phy_req_page(req_page), .phy_req_reg(req_reg),
         .phy_req_wdata(16'h0), .phy_resp(phy_resp), .phy_resp_rdata(phy_rd),
         .mdio_init_done(init_done), .link_up(link_up), .duplex(duplex), .speed(speed),
         .physr(physr_o), .bmsr(bmsr_o), .mdio_polls(polls), .cnt_snap(cnt), .snap_age(age));
@@ -260,7 +276,7 @@ module tb_eth;
         repeat (20) @(posedge clk); rst <= 0;
         // MDIO init with the link down
         wait (init_done);
-        begin
+        if (!PHY_E) begin
             bit [36:0] exp [10] = '{{16'h0000, 5'h1f, 16'h0d08}, {16'h0d08, 5'h11, 16'h0109}, {16'h0d08, 5'h1f, 16'h0d08},
                                     {16'h0d08, 5'h15, 16'h0011}, {16'h0d08, 5'h1f, 16'h0a5d}, {16'h0a5d, 5'h10, 16'h0000},
                                     {16'h0a5d, 5'h1f, 16'h0000}, {16'h0000, 5'h04, 16'h0101},
@@ -269,18 +285,47 @@ module tb_eth;
             else for (int i = 0; i < 10; i++)
                 if (u_phy.wlog[i] != exp[i]) fail($sformatf("MDIO init write %0d = %h exp %h", i, u_phy.wlog[i], exp[i]));
             $display("INFO_TB MDIO init sequence checked (%0d writes)", u_phy.wlog.size());
+        end else begin
+            // the RTL8211E: page 0, EEE advertisement (MMD 7 register 0x3c through registers 13 / 14) = 0, the
+            // advertisement, restart auto-negotiation; no delay register is written
+            bit [36:0] exp [8] = '{{16'h0000, 5'h1f, 16'h0000}, {16'h0000, 5'h0d, 16'h0007}, {16'h0000, 5'h0e, 16'h003c},
+                                   {16'h0000, 5'h0d, 16'h4007}, {16'h0000, 5'h0e, 16'h0000}, {16'h0000, 5'h04, 16'h0101},
+                                   {16'h0000, 5'h09, 16'h0200}, {16'h0000, 5'h00, 16'h1340}};
+            if (u_phy.wlog.size() < 8) fail("MDIO init: too few writes");
+            else for (int i = 0; i < 8; i++)
+                if (u_phy.wlog[i] != exp[i]) fail($sformatf("MDIO init write %0d = %h exp %h", i, u_phy.wlog[i], exp[i]));
+            $display("INFO_TB MDIO init sequence of the RTL8211E checked (%0d writes)", u_phy.wlog.size());
         end
         // host PHY register read (page 0 reg 2 = PHY ID 1)
         @(posedge clk); phy_req <= 1; wait (phy_resp); @(posedge clk); phy_req <= 0;
         if (phy_rd != 16'h001C) fail($sformatf("PHY_REG read %h", phy_rd));
+        if (PHY_E) begin
+            // a host read on extension page 0x2c: reg 31 = 7, reg 30 = 0x2c, the read, reg 31 = 0. The request above
+            // was dropped a cycle after its response, so the manager repeats it once: the first response here may be
+            // that repeat's, and the request is made again.
+            int n0, hit; bit [36:0] seq3 [3] = '{{16'h0000, 5'h1f, 16'h0007}, {16'h0007, 5'h1e, 16'h002c}, {16'h0007, 5'h1f, 16'h0000}};
+            @(posedge clk); n0 = u_phy.wlog.size(); req_page <= 16'h802c; req_reg <= 5'h1a;
+            hit = 0;
+            for (int k = 0; k < 3 && !hit; k++) begin
+                @(posedge clk); phy_req <= 1; wait (phy_resp); @(posedge clk); phy_req <= 0;
+                for (int i = n0; i + 2 < u_phy.wlog.size(); i++)
+                    if (u_phy.wlog[i] == seq3[0] && u_phy.wlog[i+1] == seq3[1] && u_phy.wlog[i+2] == seq3[2]) hit = 1;
+            end
+            wait (!phy_resp); repeat (2) @(posedge clk);
+            req_page <= 16'h0000; req_reg <= 5'h02;
+            if (!hit) begin
+                fail("no extension-page sequence in the PHY's write log");
+                for (int i = n0; i < u_phy.wlog.size(); i++) $display("  write %0d: %h", i, u_phy.wlog[i]);
+            end else $display("INFO_TB host request on an extension page checked");
+        end
         // link up at 1000 Mbit/s
-        physr <= 16'h002C; giga <= 1;
+        physr <= PHYSR_1000; giga <= 1;
         wait (link_up); repeat (10) @(posedge clk);
         if (speed != 2'b10 || !duplex) fail("speed/duplex at 1000");
         run_suite("1000M");
         // link down, then up at 100 Mbit/s
         physr <= 16'h0000; wait (!link_up);
-        giga <= 0; physr <= 16'h001C;
+        giga <= 0; physr <= PHYSR_100;
         wait (link_up); repeat (10) @(posedge clk);
         if (speed != 2'b01) fail("speed at 100");
         run_suite("100M");

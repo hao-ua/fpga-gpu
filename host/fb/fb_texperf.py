@@ -51,7 +51,7 @@ CASES = collections.OrderedDict([
     ('t1_2048_tri_mag1',      ('tex1', [(2048, RGBA8, 'trilinear', 12)], 'pix', 0.0)),
     ('t1_2048_tri_min8',      ('tex1', [(2048, RGBA8, 'trilinear', 12)], 'min8', 0.0)),  # lambda = 3: level 3 (256 x 256)
     # min6: 6 texels per pixel -> lambda = log2 6 = 2.58, BETWEEN levels 2 and 3: every pixel samples two levels (the
-    # 'min8' cases sit exactly on level 3 and are single-level); TMU C1 (one 8-tap job per pixel) is measured on these
+    # 'min8' cases sit exactly on level 3 and are single-level)
     ('t1_2048_tri_min6',      ('tex1', [(2048, RGBA8, 'trilinear', 12)], 'min6', 0.0)),
     ('t2_2048tri_256_min6',   ('tex2', [(2048, RGBA8, 'trilinear', 12), (256, RGBA8, 'bilinear', 1)], 'min6', 1.0)),
     ('t4_2x2048tri_2x256_min6', ('tex4', [(2048, RGBA8, 'trilinear', 12), (256, RGBA8, 'bilinear', 1),

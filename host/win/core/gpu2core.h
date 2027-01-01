@@ -38,6 +38,7 @@ enum { G2_ACKF_NAK = 1, G2_ACKF_FULL = 2 };
 #define G2_HEAP_A_END 0x40000000u
 #define G2_HEAP_B     0x10000000u     /* board B host heap: [256 MB, 1 GB) */
 #define G2_HEAP_B_END 0x40000000u
+/* a design with both sides in one chip has one memory, and one heap for both kinds of allocation with the bounds it reports: g2_heaps */
 #define G2_GUARD_BAND 32640.0         /* board A clips x / y at +-2040 px, in 1/16 px */
 
 enum { G2_AT_BYTE, G2_AT_UBYTE, G2_AT_SHORT, G2_AT_USHORT, G2_AT_FIXED, G2_AT_FLOAT, G2_AT_FP24 };   /* VERTEX_ATTR formats */
@@ -64,7 +65,7 @@ enum { G2_USE_SAMPLED = 1, G2_USE_RT = 2, G2_USE_SCANOUT = 4, G2_USE_TRANSFER = 
 enum { G2_REG_IDELAY = 0x0000, G2_REG_PHYOPT = 0x0001, G2_REG_PHYAD = 0x0002, G2_REG_REINIT = 0x0003, G2_REG_SCRATCH = 0x0004,
        G2_REG_LINKCTL = 0x0005, G2_REG_BUILD = 0x0010 };
 
-/* STATUS word positions, fbproto.STATUS_NAMES order (layout 13, 123 words; older A builds send fewer, the rest reads 0) */
+/* STATUS word positions, fbproto.STATUS_NAMES order (layout 14, 149 words; older A builds send fewer, the rest reads 0) */
 enum {
     G2_ST_LAYOUT, G2_ST_BUILD, G2_ST_UPTIME_MS, G2_ST_FLAGS, G2_ST_PHY, G2_ST_RX_OK, G2_ST_RX_FCS, G2_ST_RX_LEN, G2_ST_RX_OVF,
     G2_ST_RX_ER, G2_ST_ARP, G2_ST_ICMP, G2_ST_UDP, G2_ST_IPCSUM, G2_ST_OTHER, G2_ST_PFDROP, G2_ST_ICMPDROP, G2_ST_TX,
@@ -94,6 +95,19 @@ enum {
        (no quad followed: dropped), TRI items sent for a visit that sent no quad, blocks an occluder pair lowered */
     G2_ST_A_CZ_CULLED, G2_ST_A_CZ_QUADS_SENT, G2_ST_A_TRI_SENT, G2_ST_A_TRI_HELD, G2_ST_A_TRI_NOQUAD, G2_ST_A_CZ_BLOCKS,
     G2_ST_A_BANDS_SKIPPED,                           /* layout 13: bands A's walk left out (G2_FL_SKIP_BANDS), cumulative */
+    /* layout 14: where board A's setup time goes, cumulative (host/fb/fbproto.py lists them). The front: cycles it waits for a
+       vertex between / within primitives, a vertex is blocked by the previous stream, the positions ahead are late, the clipper
+       works, the per-vertex setup path runs, a primitive waits for the back. The back: busy, waiting for the depth differences,
+       for the reciprocal chain, for the record's bursts or the push (of that: the push alone), the record writer refused.
+       Primitives into the clipper's full path, primitives rejected; the binner's writes refused, the geometry busy with nothing
+       running, positions waiting for the grant (all, a draw's first); the front without a vertex while the feed alone is busy /
+       the vertex core computes / a finished warp is copied out / no draw is in the vertex stage; the DDR controller's refused
+       commands, refused write data and read / write switches */
+    G2_ST_A_SU_STARVE, G2_ST_A_SU_STARVE_MID, G2_ST_A_SU_STRM, G2_ST_A_SU_LAW, G2_ST_A_SU_CLIP, G2_ST_A_SU_SET, G2_ST_A_SU_BACK,
+    G2_ST_A_SU_BBUSY, G2_ST_A_SU_B_DZ, G2_ST_A_SU_B_CHAIN, G2_ST_A_SU_B_WR, G2_ST_A_SU_B_PUSH, G2_ST_A_SU_WWAIT, G2_ST_A_CLIP_IN,
+    G2_ST_A_SU_REJ, G2_ST_A_BIN_WWAIT, G2_ST_A_GEOM_OTHER, G2_ST_A_PA_WAIT, G2_ST_A_PA_FIRST_WAIT,
+    G2_ST_A_SU_NOV_FEED, G2_ST_A_SU_NOV_CORE, G2_ST_A_SU_NOV_COPY, G2_ST_A_SU_NOV_NODRAW,
+    G2_ST_A_MIG_CMD_WAIT, G2_ST_A_MIG_WDF_WAIT, G2_ST_A_MIG_RW_SW,
     G2_ST_WORDS
 };
 #define G2_B_FLAG_MODE(f)      (((f) >> 4) & 7u)     /* decode_b_flags: the video mode */
@@ -105,6 +119,15 @@ enum {
 #define G2_B_FLAG_ABSENT(f)    (((f) >> 30) & 3u)    /* board B's flags (G2_ST_B_FLAGS): the fragment core */
 #define G2_LINK_B_ALIVE(f)     ((f) & 1u)            /* decode_link_flags */
 #define G2_LINK_TRAINED(f)     (((f) >> 2) & 1u)
+/* board A's flags bit 29: one chip holds both boards' sides, in one memory. It has one heap, [st[G2_ST_HEAP_LO], st[G2_ST_HEAP_HI]) in bytes (the two
+   words count board-link traffic on two boards), and it counts its own builds: board A's build numbers do not apply to it */
+#define G2_A_FLAG_ONE_MEM(f)   (((f) >> 29) & 1u)
+#define G2_ST_HEAP_LO          G2_ST_B_RX_WORDS
+#define G2_ST_HEAP_HI          G2_ST_A_XOFF
+/* one chip, the render engine's draw changes in its last frame (0: the build does not count them; two boards: link counters): cycles of the wait for the bank, part of
+   G2_ST_B_CYC_DRAW; draw states loaded */
+#define G2_ST_R_BANK_WAIT      G2_ST_A_NAKS_TO
+#define G2_ST_R_DRAW_LOADS     G2_ST_A_RX_WORDS
 
 typedef struct g2_board g2_board;
 
@@ -130,7 +153,10 @@ void g2_set_log(void (*fn)(const char *line));       /* process-wide; every libr
 int g2_hello(g2_board *b, int new_session);          /* <0 on failure, else the expected seq */
 int g2_status(g2_board *b, uint32_t out[G2_ST_WORDS], int *nwords);
 int g2_last_status(g2_board *b, uint32_t out[G2_ST_WORDS]);   /* the last STATUS received (0) or none yet (-1); asks for nothing */
-int g2_check_boards(g2_board *b, int min_a_build);   /* build / link / B alive; <0 + error text when not usable */
+int g2_check_boards(g2_board *b, int min_a_build);   /* build / link / B alive; <0 + error text when not usable. A one-memory design passes the build check */
+/* the host's heaps, [0] the first byte address and [1] the address after the last: a[] for board A's buffers, bb[] for board B's buffers and images.
+   Returns 1 when the design has one memory: the two ranges are then the same one heap. 0: two boards, each range in its own memory */
+int g2_heaps(g2_board *b, uint32_t a[2], uint32_t bb[2]);
 int g2_reg_read(g2_board *b, uint32_t addr, uint32_t *value);
 int g2_reg_write(g2_board *b, uint32_t addr, uint32_t value);
 
@@ -141,6 +167,11 @@ int g2_send_unseq(g2_board *b, uint8_t type, const void *body, size_t len);
 int g2_batch_begin(g2_board *b);
 int g2_batch_end(g2_board *b);
 int g2_batch_flush(g2_board *b);                     /* send what the open batch holds and keep it open */
+/* Until the open batch ends, the commands of draws (DRAW_STATE, VS_*, VERTEX_ATTR, DRAW) are kept back and buffer writes go ahead of them; g2_hold_release puts the kept ones into the batch.
+   The board runs a buffer write only when its geometry is idle, so one between two draws keeps them from overlapping. For a caller that never writes memory a draw since the last release, or
+   one of a frame in flight, still reads. Any other command releases first: everything but the buffer writes stays in order */
+void g2_hold(g2_board *b);
+int g2_hold_release(g2_board *b);
 int g2_wait_acked(g2_board *b, double timeout_s);
 int g2_wait_event(g2_board *b, g2_ref ref, g2_event *ev, double timeout_s);
 /* An EVENT has no retry, and one lost must not stop a game for a whole timeout. Commands run in order, so a FENCE that answers proves what came before it is done: after patience_s with no answer this asks with one,
@@ -265,6 +296,7 @@ typedef struct g2_heap g2_heap;
 g2_heap *g2_heap_create(uint32_t base, uint32_t end);
 void g2_heap_destroy(g2_heap *h);
 uint32_t g2_heap_alloc(g2_heap *h, uint32_t size, uint32_t align);   /* 0 = out of memory */
+uint32_t g2_heap_alloc_at(g2_heap *h, uint32_t size, uint32_t align, uint32_t phase);   /* an address that is phase (a multiple of 32) modulo align (a power of two) */
 void g2_heap_free(g2_heap *h, uint32_t addr);
 uint32_t g2_heap_free_bytes(const g2_heap *h);
 

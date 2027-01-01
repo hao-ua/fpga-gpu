@@ -1,6 +1,6 @@
 #!/bin/bash
 # run_halflife.sh - Half-Life on the FPGA GPU from WSL: starts run_halflife.cmd beside this file on Windows, with the same words
-#   host/win/run_halflife.sh              640 x 480 in a window; the picture is on board B's HDMI monitor
+#   host/win/run_halflife.sh              640 x 480 in a window; the picture is on the board's HDMI monitor
 #   host/win/run_halflife.sh 800 dump     800 x 600, every 4th frame saved      (words: 640 800 1024 1280 full info check dump nokeep recopy)
 #   HL_DIR=/mnt/d/Games/Half-Life host/win/run_halflife.sh     another install: a WSL or a Windows path
 # The game runs on Windows, Steam must be running there. run_halflife.cmd says what each word does.

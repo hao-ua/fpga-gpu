@@ -1,9 +1,11 @@
-# udp_blast.ps1 - native Windows line-rate receive test for board A (no Python needed).
-#   powershell -File host\fb\udp_blast.ps1 [-Count 200000] [-Size 1472] [-Mbps 950]
+# udp_blast.ps1 - native Windows line-rate receive test for the board on the Ethernet (no Python needed).
+#   powershell -File host\fb\udp_blast.ps1 [-Count 200000] [-Size 1472] [-Mbps 950] [-Ip 192.168.1.10]
+# -Ip: the board's address, default GPU2_IP, else 192.168.1.10.
 # Sends paced unsequenced junk datagrams (type 0x7F, seq 0) that board A counts and discards, and reads
 # the board's counters (STATUS) before and after: every datagram should show up in rx_ok / udp with
 # fcs, pfdrop and ovf at 0. Pacing matters: Windows silently drops UDP when the NIC queue is full.
-param([int]$Count = 200000, [int]$Size = 1472, [double]$Mbps = 950)
+param([int]$Count = 200000, [int]$Size = 1472, [double]$Mbps = 950,
+      [string]$Ip = $(if ($env:GPU2_IP) { $env:GPU2_IP } else { '192.168.1.10' }))
 Add-Type -TypeDefinition @"
 using System; using System.Net; using System.Net.Sockets; using System.Diagnostics;
 public static class FbBlast {
@@ -25,10 +27,11 @@ public static class FbBlast {
         }
         return null;
     }
-    public static string Run(int count, int size, double wireMbps) {
+    public static string Run(string ip, int count, int size, double wireMbps) {
         double tick = (size + 8 + 20 + 14 + 4 + 8 + 12) * 8.0 / (wireMbps * 1e6);   // seconds per frame on the wire
-        var ep = new IPEndPoint(IPAddress.Parse("192.168.1.10"), 5000);
-        var u = new UdpClient(new IPEndPoint(IPAddress.Parse("192.168.1.112"), 0));
+        IPAddress board = Array.Find(Dns.GetHostAddresses(ip), a => a.AddressFamily == AddressFamily.InterNetwork);
+        var ep = new IPEndPoint(board, 5000);
+        var u = new UdpClient(new IPEndPoint(IPAddress.Any, 0));
         u.Client.SendBufferSize = 8 << 20; u.Client.ReceiveBufferSize = 8 << 20;
         var s0 = Status(u, ep); System.Threading.Thread.Sleep(20); while (u.Available > 0) { IPEndPoint f = null; u.Receive(ref f); }
         s0 = Status(u, ep);
@@ -53,4 +56,4 @@ public static class FbBlast {
     }
 }
 "@
-[FbBlast]::Run($Count, $Size, $Mbps)
+[FbBlast]::Run($Ip, $Count, $Size, $Mbps)

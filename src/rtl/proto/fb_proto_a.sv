@@ -19,7 +19,8 @@
 //     reverts (and re-inits again) after PHY_TRIAL_CYCLES unless other traffic arrives.
 // Reply channels to fb_reply: 0 = ACK, 1 = local reply (PHY_REG / REG), 2 = STATUS.
 // A descriptor word (K_D0) arriving in the middle of a datagram means the datagram was cut by an
-// Ethernet link drop: the partial datagram is abandoned (counted as bad) and parsing restarts there.
+// Ethernet link drop: the partial datagram is abandoned (counted as bad) and parsing restarts there; a queue entry
+// already begun is filled up to its announced length first.
 `default_nettype none
 module fb_proto_a #(
     parameter int        RING_LOG2     = 21,
@@ -84,9 +85,20 @@ module fb_proto_a #(
     import fb_pkg::*;
     localparam int RING = 1 << RING_LOG2;
 
+    // ---------------- the word the parser looks at ----------------
+    // the payload FIFO's head in a register: the FIFO's output is a block RAM's unregistered one, and the parser's state,
+    // its fields and the burst packer all act on the word in the cycle they see it
+    reg          hd_v = 1'b0; reg [35:0] hd;
+    reg          pop;                               // the parser takes the word
+    assign pf_ren = pf_valid && (!hd_v || pop);
+    always @(posedge clk) begin
+        if (rst) hd_v <= 1'b0; else if (pf_ren) hd_v <= 1'b1; else if (pop) hd_v <= 1'b0;
+        if (pf_ren) hd <= pf_data;
+    end
+
     // ---------------- datagram parser ----------------
     typedef enum logic [3:0] {P_D0, P_D1, P_D2, P_D3, P_H0, P_H1, P_DECIDE, P_LOCAL, P_EXEC,
-                              P_QHDR, P_QBODY, P_SKIP} pst_t;
+                              P_QHDR, P_QBODY, P_QFILL, P_SKIP} pst_t;
     pst_t        ps;
     reg  [15:0]  dlen, dport, rem;                  // datagram bytes, source port, payload words left
     reg  [31:0]  dip;
@@ -98,27 +110,37 @@ module fb_proto_a #(
     reg  [31:0]  lw [0:3];                          // local message body words
     reg  [2:0]   lwi;
     reg  [2:0]   bwi;                               // word index inside the body burst
-    reg  [255:0] bbuf;
 
-    wire [1:0]   kind     = pf_data[35:34];
-    wire         is_d0    = pf_valid && kind == K_D0;
+    wire [1:0]   kind     = hd[35:34];
+    wire         is_d0    = hd_v && kind == K_D0;
     wire         can_push = !q_valid || q_ready;
     wire [RING_LOG2:0] q_free = RING - q_used;
-    wire [15:0]  need     = 16'd1 + ((blen + 16'd31) >> 5);
+    // the entry's size in bursts (the header burst + the body, dlen - 8 bytes) and whether the queue has room for it, in
+    // registers: dlen stands from the first descriptor word on, the decision comes at least five words later
+    reg  [15:0]  need; reg q_room;
+    always @(posedge clk) begin need <= 16'd1 + ((dlen + 16'd23) >> 5); q_room <= q_ok && (q_free >= need); end
+    wire         sq_eq    = (mseq == exp_seq);
     wire signed [31:0] sd = mseq - exp_seq;
 
-    reg pop;
     always @(*) begin
         pop = 1'b0;
         case (ps)
-            P_D0:              pop = pf_valid;                       // descriptor (or junk to skip)
-            P_D1, P_D2, P_D3:  pop = pf_valid && kind == K_DN;
-            P_H0, P_H1, P_LOCAL, P_SKIP: pop = pf_valid && !is_d0 && rem != 0;
-            P_QBODY:           pop = pf_valid && !is_d0 && rem != 0 && can_push;
+            P_D0:              pop = hd_v;                       // descriptor (or junk to skip)
+            P_D1, P_D2, P_D3:  pop = hd_v && kind == K_DN;
+            P_H0, P_H1, P_LOCAL, P_SKIP: pop = hd_v && !is_d0 && rem != 0;
+            P_QBODY:           pop = hd_v && !is_d0 && rem != 0 && can_push;
             default:           pop = 1'b0;
         endcase
     end
-    assign pf_ren = pop;
+
+    // the burst being packed is the queue's push register itself: a body word goes straight into its lane, and the last
+    // one raises q_valid. A word is taken only while the register is empty or its burst leaves this cycle (can_push), so a
+    // burst on offer never changes. Lanes behind an entry's last word keep old contents: the dispatcher reads an entry by
+    // its byte count, and of the header burst words 0 and 1 only
+    always @(posedge clk) begin
+        if (ps == P_QHDR && can_push) q_data[63:0] <= {mseq, Q_MARK, mtype, blen};
+        for (int l = 0; l < 8; l++) if (ps == P_QBODY && pop && bwi == 3'(l)) q_data[l*32 +: 32] <= hd[31:0];
+    end
 
     // ---------------- ACK state ----------------
     reg  [7:0]   unacked;
@@ -158,37 +180,37 @@ module fb_proto_a #(
             if (boot_t == 17'd100_000) idelay_ld <= 1'b1;
             // ---- parser ----
             case (ps)
-                P_D0: if (pf_valid) begin
-                    if (kind == K_D0) begin dlen <= pf_data[15:0]; dport <= pf_data[31:16]; ps <= P_D1; end
+                P_D0: if (hd_v) begin
+                    if (kind == K_D0) begin dlen <= hd[15:0]; dport <= hd[31:16]; ps <= P_D1; end
                     else c_bad <= c_bad + 1;                 // stray word: skipped
                 end
-                P_D1: if (pf_valid) begin if (kind == K_DN) begin dip <= pf_data[31:0]; ps <= P_D2; end else ps <= P_D0; end
-                P_D2: if (pf_valid) begin if (kind == K_DN) begin dmac[31:0] <= pf_data[31:0]; ps <= P_D3; end else ps <= P_D0; end
-                P_D3: if (pf_valid) begin
+                P_D1: if (hd_v) begin if (kind == K_DN) begin dip <= hd[31:0]; ps <= P_D2; end else ps <= P_D0; end
+                P_D2: if (hd_v) begin if (kind == K_DN) begin dmac[31:0] <= hd[31:0]; ps <= P_D3; end else ps <= P_D0; end
+                P_D3: if (hd_v) begin
                     if (kind == K_DN) begin
-                        dmac[47:32] <= pf_data[15:0];
+                        dmac[47:32] <= hd[15:0];
                         rem <= (dlen + 16'd3) >> 2;
                         if (dlen < 16'd8) begin c_bad <= c_bad + 1; ps <= P_SKIP; end
                         else ps <= P_H0;
                     end else ps <= P_D0;
                 end
                 P_H0: if (is_d0) begin c_bad <= c_bad + 1; ps <= P_D0; end
-                      else if (pf_valid) begin
-                          hdr_ok <= pf_data[15:0] == FB_MAGIC && pf_data[23:16] == FB_VERSION;
-                          mtype <= pf_data[31:24]; rem <= rem - 1'b1; ps <= P_H1;
+                      else if (hd_v) begin
+                          hdr_ok <= hd[15:0] == FB_MAGIC && hd[23:16] == FB_VERSION;
+                          mtype <= hd[31:24]; rem <= rem - 1'b1; ps <= P_H1;
                       end
                 P_H1: if (is_d0) begin c_bad <= c_bad + 1; ps <= P_D0; end
-                      else if (pf_valid) begin mseq <= pf_data[31:0]; rem <= rem - 1'b1; blen <= dlen - 16'd8; ps <= P_DECIDE; end
+                      else if (hd_v) begin mseq <= hd[31:0]; rem <= rem - 1'b1; blen <= dlen - 16'd8; ps <= P_DECIDE; end
                 P_DECIDE: begin
                     if (!hdr_ok) begin c_bad <= c_bad + 1; ps <= P_SKIP; end
                     else begin
                         host_valid <= 1'b1; host_mac <= dmac; host_ip <= dip; host_port <= dport;
                         if (mseq == 32'd0) begin lwi <= 0; lw[0] <= 0; lw[1] <= 0; lw[2] <= 0; lw[3] <= 0; ps <= P_LOCAL; end
-                        else if (sd == 0 && q_ok && q_free >= need) begin
+                        else if (sq_eq && q_room) begin
                             ps <= P_QHDR;
                         end else begin
-                            if (sd == 0)      begin c_full <= c_full + 1; full_f <= 1'b1; end
-                            else if (sd > 0)  begin c_gap  <= c_gap + 1;  nak_f  <= 1'b1; end
+                            if (sq_eq)        begin c_full <= c_full + 1; full_f <= 1'b1; end
+                            else if (!sd[31]) begin c_gap  <= c_gap + 1;  nak_f  <= 1'b1; end
                             else                    c_dup  <= c_dup + 1;
                             if (nak_t == 0) begin ack_now <= 1'b1; nak_t <= NAK_HOLD; end
                             ps <= P_SKIP;
@@ -198,8 +220,8 @@ module fb_proto_a #(
                 P_LOCAL: begin                                // collect up to 4 body words
                     if (is_d0) begin c_bad <= c_bad + 1; ps <= P_D0; end
                     else if (rem == 0) ps <= P_EXEC;
-                    else if (pf_valid) begin
-                        if (lwi < 4) begin lw[lwi[1:0]] <= pf_data[31:0]; lwi <= lwi + 1'b1; end
+                    else if (hd_v) begin
+                        if (lwi < 4) begin lw[lwi[1:0]] <= hd[31:0]; lwi <= lwi + 1'b1; end
                         rem <= rem - 1'b1;
                     end
                 end
@@ -264,30 +286,32 @@ module fb_proto_a #(
                     ps <= P_D0;
                 end
                 P_QHDR: if (can_push) begin
-                    q_valid <= 1'b1;
-                    q_data  <= {192'h0, mseq, Q_MARK, mtype, blen};
-                    exp_seq <= exp_seq + 1; c_acc <= c_acc + 1; unacked <= unacked + 1'b1;
-                    bwi <= 0; bbuf <= 256'h0;
-                    ps <= (rem == 0) ? P_D0 : P_QBODY;
+                    q_valid <= 1'b1; bwi <= 0;
+                    if (rem == 0) begin
+                        exp_seq <= exp_seq + 1; c_acc <= c_acc + 1; unacked <= unacked + 1'b1; ps <= P_D0;
+                    end else ps <= P_QBODY;
                 end
                 P_QBODY: begin
-                    if (is_d0) begin c_bad <= c_bad + 1; ps <= P_D0; end      // cut datagram (entry stays short)
+                    if (is_d0) begin c_bad <= c_bad + 1; ps <= P_QFILL; end   // cut datagram
                     else if (pop) begin
-                        if (bwi == 3'd7 || rem == 16'd1) begin
-                            q_valid <= 1'b1;
-                            q_data  <= (bbuf & ~(256'hFFFFFFFF << (bwi*32))) | ({224'h0, pf_data[31:0]} << (bwi*32));
-                            bbuf <= 256'h0; bwi <= 0;
-                        end else begin
-                            bbuf[bwi*32 +: 32] <= pf_data[31:0]; bwi <= bwi + 1'b1;
+                        bwi <= bwi + 1'b1; rem <= rem - 1'b1;
+                        if (bwi == 3'd7 || rem == 16'd1) q_valid <= 1'b1;
+                        if (rem == 16'd1) begin             // the entry is whole: the datagram counts as received
+                            exp_seq <= exp_seq + 1; c_acc <= c_acc + 1; unacked <= unacked + 1'b1; ps <= P_D0;
                         end
-                        rem <= rem - 1'b1;
-                        if (rem == 16'd1) ps <= P_D0;
                     end
+                end
+                // the entry's header announced its length: the bursts a cut datagram did not bring are pushed with whatever
+                // the register holds, so that the next entry starts where the dispatcher looks for it. The datagram does
+                // not count as received: the host sends it again
+                P_QFILL: if (can_push) begin
+                    q_valid <= 1'b1; bwi <= 0;
+                    if (rem <= 16'd8 - {13'd0, bwi}) ps <= P_D0; else rem <= rem - (16'd8 - {13'd0, bwi});
                 end
                 P_SKIP: begin
                     if (is_d0) ps <= P_D0;
                     else if (rem == 0) ps <= P_D0;
-                    else if (pf_valid) rem <= rem - 1'b1;
+                    else if (hd_v) rem <= rem - 1'b1;
                 end
                 default: ps <= P_D0;
             endcase
@@ -356,7 +380,7 @@ module fb_proto_a #(
         end
     end
     // STATUS: 2 header words + STATUS_WORDS, snapshot at start
-    reg [6:0]  s_i; reg [31:0] s_w [0:STATUS_WORDS+1];
+    reg [$clog2(STATUS_WORDS+2)-1:0] s_i; reg [31:0] s_w [0:STATUS_WORDS+1];
     integer k;
     always @(posedge clk) begin
         if (rst) s_busy <= 1'b0;

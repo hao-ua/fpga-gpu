@@ -28,13 +28,16 @@ module zq_tri (
         sh = {31'd0, ev} << sa;
         shk = sh[31:14];
     endfunction
-    function automatic [5:0] lsc(input [31:0] e);
-        lsc = 6'd31;
-        for (int i = 30; i >= 0; i--) if (e[i] != e[31] && lsc == 6'd31) lsc = 6'(30 - i);
+    // a step stays within 18 bits after its shift by sa = k + 14 when none of its top sa bits below the sign differs
+    // from the sign: bits [30 : 31 - sa]
+    function automatic [30:0] top_mask(input [5:0] sa);
+        top_mask = (sa >= 6'd31) ? 31'h7FFF_FFFF : ~(31'h7FFF_FFFF >> sa);
     endfunction
     // m = round(P 2^(ed - 73)), P = mR md (34 bits): the slope per e' unit — in two steps (timing at 120 MHz: the
     // variable 36-bit round + shift straight off the multiplier is 19-21 logic levels): the rounding add with a
-    // registered shift amount (slope_q), the shift and sign a cycle later (slope_m)
+    // registered shift amount (slope_q), the shift and sign a cycle later (slope_m). The two slopes pass one copy of both
+    // steps a cycle apart: the shift amount, the zero case and the sign of slope 1 are formed at c = 1, of slope 2 at
+    // c = 2 (*_q: beside the rounding add), and move on with the sum (*_m: beside the shift)
     function automatic [35:0] slope_q(input [33:0] P, input [6:0] sh);
         slope_q = {2'b00, P} + (36'd1 << (sh - 7'd1));
     endfunction
@@ -43,7 +46,9 @@ module zq_tri (
         qs = q >> sh; mag = zero ? 25'd0 : qs[24:0];
         slope_m = neg ? -$signed(mag) : $signed(mag);
     endfunction
-    reg [6:0] sh1_r, sh2_r; reg z1_r, z2_r, ng1_r, ng2_r; reg [35:0] q1, q2;   // the slopes' shift amounts, zero cases, signs
+    wire [6:0] ed_s = (c == 4'd1) ? ed1 : ed2, sh_s = 7'd73 - ed_s;
+    reg [6:0] sh_q, sh_m; reg z_q, z_m, ng_q, ng_m; reg [35:0] q;
+    wire signed [24:0] slope = slope_m(q, sh_m, z_m, ng_m);
     // the output words' start-time terms, registered at c = 1 (computed in the assembly at c = 10 they would be 16 logic
     // levels from r_z0)
     reg signed [31:0] Z0_r, M_r; reg ok_r;
@@ -51,6 +56,8 @@ module zq_tri (
     reg signed [24:0] ma; reg signed [17:0] mb; reg signed [42:0] mp;
     always @(posedge clk) mp <= ma * mb;
     reg signed [17:0] sp [0:3]; reg bad;
+    reg [30:0] xs_r, msk_r;                         // a step with its sign folded out, tested against the shift's mask a
+                                                    // cycle later; the mask stands from c = 1
     reg signed [24:0] m1, m2; reg signed [43:0] acc, Sx, Sy;
     wire signed [43:0] mp44 = 44'(mp);
     // Z0 = floor(z0 2^24) = m0 2^(e0 - 55) (z0 >= 0 here), the margin
@@ -69,19 +76,20 @@ module zq_tri (
             c <= c + 4'd1;
             if (c <= 4'd3) begin                                  // the steps: A1' A2' B1' B2', each within 18 bits
                 sp[c[1:0]] <= shk(st[c[1:0]], k);
-                if (lsc(st[c[1:0]]) < 6'(k + 6'sd14)) bad <= 1'b1;
+                xs_r <= st[c[1:0]][30:0] ^ {31{st[c[1:0]][31]}};
             end
-            if (c == 4'd1) begin                                  // (r_* stand from c = 0: every start-time term registered here)
-                sh1_r <= 7'd73 - ed1; z1_r <= (ed1 == 7'd0) || ((7'd73 - ed1) >= 7'd36); ng1_r <= r_R[23] ^ r_dz1[23];
-                sh2_r <= 7'd73 - ed2; z2_r <= (ed2 == 7'd0) || ((7'd73 - ed2) >= 7'd36); ng2_r <= r_R[23] ^ r_dz2[23];
-                Z0_r <= Z0; M_r <= $signed(M); ok_r <= ok_in;
-            end
+            if (c == 4'd0) msk_r <= top_mask(6'(k + 6'sd14));
+            if (c >= 4'd1 && c <= 4'd4 && (xs_r & msk_r) != 31'd0) bad <= 1'b1;   // (bad is read at c = 10)
+            // (r_* stand from c = 0: every start-time term is registered at c = 1, slope 2's at c = 2)
+            sh_q <= sh_s; z_q <= (ed_s == 7'd0) || (sh_s >= 7'd36); ng_q <= r_R[23] ^ ((c == 4'd1) ? r_dz1[23] : r_dz2[23]);
+            sh_m <= sh_q; z_m <= z_q; ng_m <= ng_q; q <= slope_q(34'(mp), sh_q);
+            if (c == 4'd1) begin Z0_r <= Z0; M_r <= $signed(M); ok_r <= ok_in; end
             case (c)
                 4'd0: begin ma <= {8'd0, mR}; mb <= {1'b0, {|ed1, r_dz1[15:0]}}; end
                 4'd1: begin ma <= {8'd0, mR}; mb <= {1'b0, {|ed2, r_dz2[15:0]}}; end
-                4'd2: q1 <= slope_q(34'(mp), sh1_r);                                           // (mp = mR md1)
-                4'd3: begin m1 <= slope_m(q1, sh1_r, z1_r, ng1_r); q2 <= slope_q(34'(mp), sh2_r); end   // (mp = mR md2)
-                4'd4: begin m2 <= slope_m(q2, sh2_r, z2_r, ng2_r); ma <= m1; mb <= sp[0]; end // A1' m1 (m1 since c = 3)
+                // (mp = mR md1 at c = 2, mR md2 at c = 3: their rounded sums are in q a cycle later)
+                4'd3: m1 <= slope;
+                4'd4: begin m2 <= slope; ma <= m1; mb <= sp[0]; end                           // A1' m1 (m1 since c = 3)
                 4'd5: begin ma <= m2; mb <= sp[1]; end                                        // A2' m2 (m2 since c = 4)
                 4'd6: begin ma <= m1; mb <= sp[2]; acc <= mp44; end                           // B1' m1
                 4'd7: begin ma <= m2; mb <= sp[3]; Sx <= acc + mp44; end                      // B2' m2

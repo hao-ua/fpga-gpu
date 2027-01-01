@@ -1,12 +1,12 @@
 @echo off
 rem run_halflife.cmd - Half-Life (Steam) on the FPGA GPU, from a copy: the install stays as it is. run_halflife.sh starts this from WSL.
-rem   run_halflife.cmd           play at 640 x 480 in a window on the PC; the picture is on board B's HDMI monitor
-rem   run_halflife.cmd 800       800 x 600; also 1024 (1024 x 768) and 1280 (1280 x 720): board B's video modes, 640 is the default
+rem   run_halflife.cmd           play at 640 x 480 in a window on the PC; the picture is on the board's HDMI monitor
+rem   run_halflife.cmd 800       800 x 600; also 1024 (1024 x 768) and 1280 (1280 x 720): the board's video modes, 640 is the default
 rem   run_halflife.cmd full      full screen on the PC instead of a window (the PC's monitor changes mode)
-rem   run_halflife.cmd info      only say what the game renders with: starts nothing, copies nothing, needs no boards
+rem   run_halflife.cmd info      only say what the game renders with: starts nothing, copies nothing, needs no board
 rem   run_halflife.cmd check     everything but starting the game: copies it the first time, about 0.55 GB
 rem   run_halflife.cmd dump      also saves every 4th frame as a .bmp in the copy's frames folder
-rem   run_halflife.cmd nokeep    every vertex is streamed: tells a fault of buffers kept on board A from any other
+rem   run_halflife.cmd nokeep    every vertex is streamed: tells a fault of buffers kept on the board from any other
 rem   run_halflife.cmd recopy    copy the game again, after Steam has updated it
 rem Words go together: run_halflife.cmd 800 dump. Steam must be running: the copy gets steam_appid.txt (70) so Steam does not start the install.
 rem hl.exe imports no graphics library, it loads hw.dll at run time and hw.dll imports opengl32.dll: run_game.ps1 reads hl.exe's own imports

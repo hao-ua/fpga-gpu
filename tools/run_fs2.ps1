@@ -6,7 +6,10 @@
 # Per program: +TOL_8 when it uses RSQRT / LOG2 / EXP2 / RCP (the reference approximates them; RCP is exact with
 # --exact-rcp, applied when RCP is present), --deep for the stack-violation programs (*stk*). -Active HEX runs a partial
 # warp (golden --active). Prints one line per program and a summary; exit code 1 on any failure.
-param([switch]$All, [string]$List = "", [int]$Warps = 4, [string]$Active = "", [switch]$Verbose, [int]$Pre = 0, [string]$Tag = "", [string]$Defines = "")
+#   -Skip "SIN|COS": leave out the programs that use one of these operations (a core built without a kind of unit —
+#   -Defines TB_NSC0, TB_NINT0, TB_NODIV — kills a warp that reaches one; the compilers lower them instead)
+param([switch]$All, [string]$List = "", [int]$Warps = 4, [string]$Active = "", [switch]$Verbose, [int]$Pre = 0, [string]$Tag = "", [string]$Defines = "",
+      [string]$Skip = "")
 $ErrorActionPreference = 'Continue'
 $root = (Resolve-Path "$PSScriptRoot\..").Path
 Set-Location $root
@@ -18,9 +21,10 @@ if ($All) {
 }
 if ($progs.Count -eq 0) { Write-Output "no programs (use -All or -List a,b)"; exit 1 }
 $wroot = "/mnt/c" + ($root.Substring(2) -replace '\\', '/')
-$fail = 0; $first = $true
+$fail = 0; $first = $true; $skipped = 0
 foreach ($p in $progs) {
     $src = Get-Content "$root\tests\$p.sasm"
+    if ($Skip -ne "" -and ($src -match "^\s*($Skip)\b")) { $skipped++; continue }
     $opt = ""; $tol = 0
     if ($src -match '^\s*(RCP|RCPM|DIV)\b') { $opt += " --exact-rcp" }
     if ($src -match '^\s*(RSQRT|LOG2|EXP2|RCP|SQRT|RCPM|RSQM|DIV)\b') { $tol = 8 }
@@ -42,5 +46,5 @@ foreach ($p in $progs) {
     if ($Verbose) { $out | ForEach-Object { "    $_" } }
     if ($res -match 'TB_PASS') { Write-Output "ok   $line" } else { Write-Output "FAIL $p : $res"; $fail++ }
 }
-Write-Output "run_fs2: $($progs.Count) programs, $fail failed"
+Write-Output "run_fs2: $($progs.Count - $skipped) programs, $fail failed"
 exit $(if ($fail -eq 0) { 0 } else { 1 })

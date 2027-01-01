@@ -1,5 +1,5 @@
 // board_a_core — board A: everything except
-// the MIG/clock wrapper, so benches can attach a MIG model. clk_sys = MIG ui_clk (100 MHz).
+// the MIG/clock wrapper, so benches can attach a MIG model. clk_sys = MIG ui_clk.
 //   eth_stack -> fb_proto_a -> ddr_fifo (ingress ring, mem_arb R0/W0) -> fb_dispatch_a -> xfer_lin (R1/W1)
 //   replies: fb_proto_a (ACK, PHY/REG, STATUS) + fb_dispatch_a (EVENT, READ_DATA) + link_a_port (B's EVENTs and READ_DATA)
 //            -> fb_reply -> eth_stack
@@ -38,7 +38,18 @@ module board_a_core #(
     parameter int    B_ALIVE        = CLK_HZ / 100,        // 10 ms
     parameter int    B_WAIT         = CLK_HZ / 10,         // 100 ms: a B command waits this long for the board link
     parameter int    RENDER_TIMEOUT = 3 * CLK_HZ,          // 3 s: a FLUSH's frame B has not finished by then is aborted
-    parameter bit    LINK_SIM_SHIFTER = 1'b0
+    parameter int    RS_AHEAD_AW    = 12,                  // the link port's run-ahead FIFO for the render stream: 2**RS_AHEAD_AW + 2 beats
+    parameter bit    LINK_SIM_SHIFTER = 1'b0,
+    // the vertex core's attached parts: its lanes (4, 8, 16 or 32 = that many four-lane modules x 4: the vertices of
+    // a warp) and its quarter-rate units per kind (-1 = one per lane module; fewer = that kind's operations take
+    // longer; 0 = none, where the compilers lower the kind — STATUS flags bit 31: no SIN / COS, bit 30: no integer
+    // divider). a_geom VS_NL, VS_NSFU, VS_NSC, VS_NCVT, VS_NINT, VS_INT_DIV
+    parameter int    VS_NL          = 16,
+    parameter int    VS_NSFU        = -1,
+    parameter int    VS_NSC         = -1,
+    parameter int    VS_NCVT        = -1,
+    parameter int    VS_NINT        = -1,
+    parameter bit    VS_INT_DIV     = 1'b1
 )(
     input  wire         clk_sys, rst_sys, calib_done, clk_idelay,
     // Ethernet PHY
@@ -64,16 +75,13 @@ module board_a_core #(
     import fb_pkg::*;
     localparam int RF_AW = 11;
 
-    // Resets, registered twice: the MIG's reset register sits beside the DDR banks while the users are spread over the
-    // whole die (up to 9.5 ns of routing); the second stage may be replicated (max_fanout).
-    // rst_d1 replicated by synthesis: alone it would drive ~70 replicas of rst_ddr spread over the die (about 7.8 ns of
-    // route on 0 logic levels, too much at 120 MHz)
-    reg rst_s1 = 1'b1; (* max_fanout = 12 *) reg rst_d1 = 1'b1;
-    (* max_fanout = 40 *) reg rst_s = 1'b1, rst_ddr = 1'b1;
-    always @(posedge clk_sys) begin
-        rst_s1 <= rst_sys; rst_d1 <= rst_sys | ~calib_done;
-        rst_s  <= rst_s1;  rst_ddr <= rst_d1;
-    end
+    // ---------------- resets: rst_s the system reset, rst_ddr the same held until the DDR calibration completes;
+    //                  rst_s1 / rst_d1 one clock ahead of them, for a part's own reset register. u_rst's
+    //                  second-stage registers are replicated by fanout
+    //                  ----------------
+    wire rst_s1, rst_d1, rst_s, rst_ddr;
+    bac_rst u_rst (.clk_sys(clk_sys), .rst_sys(rst_sys), .calib_done(calib_done),
+        .rst_s1(rst_s1), .rst_d1(rst_d1), .rst_s(rst_s), .rst_ddr(rst_ddr));
 
     // ---------------- Ethernet ----------------
     wire        pf_v, pf_ren; wire [35:0] pf_d;
@@ -100,13 +108,14 @@ module board_a_core #(
         .physr(physr), .bmsr(bmsr), .mdio_polls(mdio_polls), .cnt_snap(cnt), .snap_age(snap_age),
         .ip_addr(ip_addr), .ip_valid(ip_valid), .ip_leased(ip_leased), .dhcp_state(dhcp_state));
 
-    // ---------------- memory arbiter: R0/W0 ingress ring, R1/W1 transfer engine, R2/R3/R4 + W2/W3 the geometry stage
-    //                  (vertex fetch, program load, the render side's bin lists / records; triangle records, bin lists)
-    //                  ----------------
+    // ---------------- memory arbiter: R0/W0 ingress ring, R1/W1 transfer engine, R2/R3/R4 + W2 the geometry stage
+    //                  (vertex fetch, program load, the render side's bin lists / records; its write queue: triangle
+    //                  records, bin lists) ----------------
     wire [4:0] r_en, r_rdy, r_valid; wire [5*29-1:0] r_addr; wire [255:0] rd_data;
-    wire [3:0] w_req, w_en, w_wren, w_wend, w_rdy, w_wdf_rdy; wire [4*29-1:0] w_addr;
-    wire [4*256-1:0] w_data; wire [4*32-1:0] w_mask;
-    mem_arb #(.NR(5), .NW(4), .RO_AW(5), .RO_RESERVE(4), .MUST_RUN(5'b00000)) u_arb (
+    wire [2:0] w_req, w_en, w_wren, w_wend, w_rdy, w_wdf_rdy; wire [3*29-1:0] w_addr;
+    wire [3*256-1:0] w_data; wire [3*32-1:0] w_mask;
+    wire       g_fin, g_mem_ok;
+    mem_arb #(.NR(5), .NW(3), .RO_AW(5), .RO_RESERVE(4), .MUST_RUN(5'b00000)) u_arb (
         .clk(clk_sys), .rst(rst_ddr), .r_en(r_en), .r_addr(r_addr), .r_rdy(r_rdy), .r_valid(r_valid), .rd_data(rd_data),
         .w_req(w_req), .w_en(w_en), .w_addr(w_addr), .w_data(w_data), .w_mask(w_mask), .w_wren(w_wren),
         .w_wend(w_wend), .w_rdy(w_rdy), .w_wdf_rdy(w_wdf_rdy),
@@ -166,7 +175,8 @@ module board_a_core #(
         .link_ok(link_ok), .f_valid(f_valid), .f_data(f_data), .f_len(f_len), .f_last(f_last), .f_ready(f_ready),
         .c_cmds(c_cmds), .c_errs(c_errs), .last_err(last_err), .last_err_seq(last_err_seq), .mt_last_errors(mt_last),
         .c_fwd(c_fwd), .c_hdr_wait(c_hdr_wait), .c_gwait(c_gwait),
-        .g_busy(g_busy), .g_rbusy(g_rbusy), .g_fb_ok(g_fb_ok), .g_draw_ok(g_draw_ok), .g_copy_busy(g_copy_busy),
+        .g_busy(g_busy), .g_rbusy(g_rbusy), .g_rwalk(g_rwalk), .g_fb_ok(g_fb_ok), .g_draw_ok(g_draw_ok), .g_copy_busy(g_copy_busy),
+        .g_fin(g_fin), .g_mem_ok(g_mem_ok),
         .g_frame_done(g_frame_done), .g_ld_done(g_ld_done), .g_render_done(g_render_done), .g_render(g_render), .g_abort(g_abort),
         .g_abort_soft(g_abort_soft), .g_resync(g_resync), .sync_go(l_sync_go),
         .g_frame(g_frame), .g_ld_start(g_ld_start),
@@ -183,15 +193,17 @@ module board_a_core #(
     wire        g_busy, g_rbusy, g_fb_ok, g_draw_ok, g_copy_busy, g_frame_done, g_ld_done, g_frame, g_ld_start, g_param_we, g_ad_we, g_ac_we, g_st_we, g_dr_start, g_err_stack;
     wire        g_rec_ovf, g_bin_ovf; wire [47:0] g_st_z, g_st_sc; wire [95:0] g_st_gb;
     wire        g_render, g_render_done, rs_v, rs_r; wire [63:0] rs_d; wire [31:0] g_c_quads, cr_rs_sent, cr_rs_consumed, c_rs_pkts;
+    wire        g_rwalk, g_rwalk_done, rs_held;      // a_render's own busy / done; the link port's run-ahead FIFO holds beats
     wire [28:0] g_ld_addr; wire [29:0] g_ad_base, g_dr_idx_base, g_ad_off, g_ad_stride; wire [11:0] g_ld_len, g_st_w, g_st_h; wire [7:0] g_param_idx, g_st_fsmask;
     wire [95:0] g_param_data, g_ac_const, g_st_vp; wire [3:0] g_ad_idx, g_ac_idx; wire g_ad_en, g_ad_norm, g_st_cw, g_st_z0, g_dr_indexed, g_dr_u8;
     wire [2:0]  g_ad_size, g_ad_type, g_dr_mode; wire [31:0] g_dr_first, g_dr_count; wire [1:0] g_st_cull; wire [12:0] g_st_did;
     wire [6:0]  g_st_lw; wire [19:0] g_tri_count;
-    wire [31:0] g_c_vis; wire [13*32-1:0] g_prof; wire [6*32-1:0] g_c_cz;
+    wire [31:0] g_c_vis; wire [13*32-1:0] g_prof; wire [6*32-1:0] g_c_cz; wire [23*32-1:0] g_prof_su;
     wire [3:0]  g_st_zc; wire g_st_lazy, g_cz_d16; wire [23:0] g_cz_init;
     wire        g_skip, g_cl_any, g_cl_sc; wire [12:0] g_cl_y0, g_cl_y1; wire [31:0] g_c_bskip;
-    a_geom #(.REC_BASE(29'h1000000), .REC_BANK_W(29'h2000000), .BINLIST_BASE(29'h5000000), .POOL_W(29'h800000)) u_geom (.clk(clk_sys), .rst(rst_ddr),
-        .g_frame(g_frame), .g_frame_done(g_frame_done), .g_rbusy(g_rbusy), .g_fb_ok(g_fb_ok), .g_draw_ok(g_draw_ok), .g_copy_busy(g_copy_busy),
+    a_geom #(.REC_BASE(29'h1000000), .REC_BANK_W(29'h2000000), .BINLIST_BASE(29'h5000000), .POOL_W(29'h800000),
+             .VS_NL(VS_NL), .VS_NSFU(VS_NSFU), .VS_NSC(VS_NSC), .VS_NCVT(VS_NCVT), .VS_NINT(VS_NINT), .VS_INT_DIV(VS_INT_DIV)) u_geom (.clk(clk_sys), .rst(rst_ddr),
+        .g_frame(g_frame), .g_frame_done(g_frame_done), .g_rbusy(g_rwalk), .g_fb_ok(g_fb_ok), .g_draw_ok(g_draw_ok), .g_copy_busy(g_copy_busy),
         .g_ld_start(g_ld_start), .g_ld_addr(g_ld_addr), .g_ld_len(g_ld_len), .g_ld_done(g_ld_done),
         .g_param_we(g_param_we), .g_param_idx(g_param_idx), .g_param_data(g_param_data),
         .g_ad_we(g_ad_we), .g_ad_idx(g_ad_idx), .g_ad_en(g_ad_en), .g_ad_type(g_ad_type), .g_ad_norm(g_ad_norm), .g_ad_base(g_ad_base), .g_ad_size(g_ad_size),
@@ -201,12 +213,13 @@ module board_a_core #(
         .g_st_zc(g_st_zc), .g_st_lazy(g_st_lazy), .g_cz_d16(g_cz_d16), .g_cz_init(g_cz_init), .c_cz(g_c_cz),
         .g_skip(g_skip), .g_cl_any(g_cl_any), .g_cl_sc(g_cl_sc), .g_cl_y0(g_cl_y0), .g_cl_y1(g_cl_y1), .c_bskip(g_c_bskip),
         .g_dr_start(g_dr_start), .g_dr_mode(g_dr_mode), .g_dr_indexed(g_dr_indexed), .g_dr_u8(g_dr_u8), .g_dr_idx_base(g_dr_idx_base),
-        .g_dr_first(g_dr_first), .g_dr_count(g_dr_count), .g_render(g_render), .g_abort(g_abort), .g_abort_soft(g_abort_soft), .g_render_done(g_render_done),
-        .c_vis(g_c_vis), .prof(g_prof),
-        .g_busy(g_busy), .err_stack(g_err_stack), .rec_ovf(g_rec_ovf), .bin_ovf(g_bin_ovf), .tri_count(g_tri_count), .c_quads(g_c_quads),
+        .g_dr_first(g_dr_first), .g_dr_count(g_dr_count), .g_render(g_render), .g_abort(g_abort), .g_abort_soft(g_abort_soft), .g_render_done(g_rwalk_done),
+        .c_vis(g_c_vis), .prof(g_prof), .prof_su(g_prof_su),
+        .g_busy(g_busy), .g_fin(g_fin), .g_mem_ok(g_mem_ok),
+        .err_stack(g_err_stack), .rec_ovf(g_rec_ovf), .bin_ovf(g_bin_ovf), .tri_count(g_tri_count), .c_quads(g_c_quads),
         .r_en(r_en[4:2]), .r_addr(r_addr[5*29-1:2*29]), .r_rdy(r_rdy[4:2]), .r_valid(r_valid[4:2]), .rd_data(rd_data),
-        .w_req(w_req[3:2]), .w_en(w_en[3:2]), .w_addr(w_addr[4*29-1:2*29]), .w_data(w_data[4*256-1:2*256]), .w_mask(w_mask[4*32-1:2*32]),
-        .w_wren(w_wren[3:2]), .w_wend(w_wend[3:2]), .w_rdy(w_rdy[3:2]), .w_wdf_rdy(w_wdf_rdy[3:2]),
+        .w_req(w_req[2]), .w_en(w_en[2]), .w_addr(w_addr[3*29-1:2*29]), .w_data(w_data[3*256-1:2*256]), .w_mask(w_mask[3*32-1:2*32]),
+        .w_wren(w_wren[2]), .w_wend(w_wend[2]), .w_rdy(w_rdy[2]), .w_wdf_rdy(w_wdf_rdy[2]),
         .rs_valid(rs_v), .rs_data(rs_d), .rs_ready(rs_r));
     xfer_lin #(.MT_PIPE(1'b1)) u_xfer (      // the pipelined memtest count (as on B; timing at 120 MHz)
         .clk(clk_sys), .rst(rst_ddr), .cmd_valid(x_cv), .cmd_op(x_op), .cmd_addr(x_addr), .cmd_len(x_len),
@@ -244,7 +257,11 @@ module board_a_core #(
         .diag(l_diag), .jm1(jm1), .jm2(jm2));
     wire        b_alive; wire [B_LSTAT_WORDS*32-1:0] b_stat; wire [31:0] c_bstat, c_bev, c_bunk, c_brd;
     wire [31:0] cr_sent, cr_consumed, c_cur_sent, c_credit_wait, c_sync, c_rs_wait;
-    link_a_port #(.IDLE_CYCLES(KEEPALIVE), .ALIVE_CYCLES(B_ALIVE)) u_lport (
+    // the render side as the dispatcher sees it: busy until a frame's beats have left the link port's run-ahead FIFO
+    bac_rside u_rside (.clk_sys(clk_sys), .rst_pre(rst_d1),
+        .g_rwalk(g_rwalk), .g_rwalk_done(g_rwalk_done), .rs_held(rs_held), .l_sync_go(l_sync_go),
+        .g_rbusy(g_rbusy), .g_render_done(g_render_done));
+    link_a_port #(.IDLE_CYCLES(KEEPALIVE), .ALIVE_CYCLES(B_ALIVE), .RS_AHEAD_AW(RS_AHEAD_AW)) u_lport (
         .clk(clk_sys), .rst(rst_s),
         .tx_valid(l_tx_valid), .tx_data(l_tx_data), .tx_cnt2(l_tx_cnt2), .tx_last(l_tx_last), .tx_ready(l_tx_ready),
         .rx_valid(l_rx_valid), .rx_data(l_rx_data), .rx_last(l_rx_last), .rx_hdr(l_rx_hdr), .rx_ready(l_rx_ready),
@@ -253,12 +270,13 @@ module board_a_core #(
         .cur_valid(cur_valid), .cur_pos(cur_pos),
         .sent(cr_sent), .consumed(cr_consumed), .c_cur_sent(c_cur_sent), .c_credit_wait(c_credit_wait),
         .c_sync(c_sync), .rs_sent(cr_rs_sent), .rs_consumed(cr_rs_consumed), .c_rs_pkts(c_rs_pkts), .c_rs_wait(c_rs_wait),
+        .rs_held(rs_held),
         .ev_req(s_req[5]), .ev_len(s_len[95:80]), .ev_valid(s_valid[5]), .ev_data(s_data[191:160]),
         .ev_ready(s_ready[5]), .ev_done(s_done[5]),
         .rd_req(s_req[6]), .rd_len(s_len[111:96]), .rd_valid(s_valid[6]), .rd_data(s_data[223:192]),
         .rd_ready(s_ready[6]), .rd_done(s_done[6]),
         .b_alive(b_alive), .b_stat(b_stat), .c_bstat(c_bstat), .c_bev(c_bev), .c_unk(c_bunk), .c_brd(c_brd));
-    assign link_ok = l_trained & l_far_up & b_alive;
+    bac_lok u_lok (.l_trained(l_trained), .l_far_up(l_far_up), .b_alive(b_alive), .link_ok(link_ok));
 
     // ---------------- reply writer ----------------
     wire [31:0] c_sent, c_dropped;
@@ -268,140 +286,36 @@ module board_a_core #(
         .s_ready(s_ready), .s_done(s_done), .rf_wen(rf_wen), .rf_wdata(rf_wd), .rf_wcount(rf_wcount),
         .c_sent(c_sent), .c_dropped(c_dropped));
 
-    // ---------------- status ----------------
-    reg [31:0] ms_div, uptime_ms;
-    always @(posedge clk_sys) begin
-        if (rst_s) begin ms_div <= 0; uptime_ms <= 0; end
-        else if (ms_div == CLK_HZ / 1000 - 1) begin ms_div <= 0; uptime_ms <= uptime_ms + 1; end
-        else ms_div <= ms_div + 1;
-    end
-    localparam int RING = 1 << RING_LOG2;
-    wire [RING_LOG2:0] q_free = RING - q_used;
-    // bits 31 / 30: the vertex core lacks SIN / COS / the integer divider (the libraries' compilers then replace those ops);
-    // this core has both, so 0
-    wire [31:0] flags = {2'b00, 3'h0, ip_leased, ip_valid, dhcp_state, phyad, 1'b0, adv1000, rxdly, idelay_tap, link_ok,
-                         host_valid, mdio_init_done, duplex, speed, link_up, calib_done};
-    wire [31:0] sw [0:STATUS_WORDS-1];
-    assign sw[0]  = STATUS_LAYOUT;
-    assign sw[1]  = BUILD_ID;
-    assign sw[2]  = uptime_ms;
-    assign sw[3]  = flags;
-    assign sw[4]  = {bmsr, physr};
-    genvar gi;
-    generate for (gi = 0; gi < 14; gi = gi + 1) begin : g_cnt
-        assign sw[5 + gi] = cnt[32*gi +: 32];
-    end endgenerate
-    assign sw[19] = exp_seq;
-    assign sw[20] = c_acc;
-    assign sw[21] = c_dup;
-    assign sw[22] = c_gap;
-    assign sw[23] = c_full;
-    assign sw[24] = c_bad;
-    assign sw[25] = c_ack;
-    assign sw[26] = 32'(q_used);
-    assign sw[27] = calib_done ? 32'({q_free, 5'b00000}) : 32'h0;
-    assign sw[28] = c_cmds;
-    assign sw[29] = c_errs;
-    assign sw[30] = last_err;
-    assign sw[31] = last_err_seq;
-    assign sw[32] = mt_last;
-    assign sw[33] = mdio_polls;
-    assign sw[34] = snap_age;
-    assign sw[35] = c_sent;
-    assign sw[36] = c_dropped;
-    // board B (from its STATUS packets, see board_b_core) and the board link
-    assign sw[37] = b_stat[0*32 +: 32];              // B flags
-    assign sw[38] = b_stat[1*32 +: 32];              // B frames
-    assign sw[39] = b_stat[3*32 +: 32];              // B measured pixel clock, kHz
-    assign sw[40] = {b_stat[2*32 +: 16], b_stat[5*32 +: 16]};   // {B underruns, B mode errors}
-    assign sw[41] = b_stat[7*32 +: 32];              // B command processor {errors, commands}
-    assign sw[42] = {l_eye, l_phase, 8'h0, 1'b0, l_guard_fail, l_tx_enabled, l_training, l_far_up, l_trained,
-                     l_lock, b_alive};
-    assign sw[43] = c_fwd;                           // commands forwarded to B
-    assign sw[44] = c_bev;                           // B events relayed to the host
-    assign sw[45] = c_bstat;                         // B status packets
-    assign sw[46] = {l_crc[15:0], l_par[15:0]};      // A receiver: CRC / parity events
-    assign sw[47] = {l_disc[15:0], l_retx[15:0]};    // A: packets discarded by our receiver, our TX rewinds
-    // layout 3: link diagnostics (link_rx_diag on A's receiver), B's receiver and transfer counters
-    assign sw[48] = linkctl;                         // REG_LINKCTL (b0 = fill words on A's transmit lane)
-    assign sw[49] = l_parmap;                        // A receiver parity errors per half {.., high, low}
-    genvar gd;
-    generate for (gd = 0; gd < 8; gd = gd + 1) begin : g_diag
-        assign sw[50 + gd] = l_diag[gd*32 +: 32];    // bursts, after long gap, histogram, last error, last word,
-    end endgenerate                                  // fill words, fill parity errors, parity errors (real words)
-    assign sw[58] = l_drops;                         // A receiver lock losses
-    assign sw[59] = {l_frm[15:0], 8'h0, l_train_cnt}; // A receiver frame errors, trainings
-    assign sw[60] = b_stat[8*32 +: 32];              // B receiver {CRC, parity}
-    assign sw[61] = b_stat[9*32 +: 32];              // B {trainings, fill on, parity errors (real words)}
-    assign sw[62] = b_stat[10*32 +: 32];             // B images created
-    assign sw[63] = b_stat[11*32 +: 32];             // B pixels written (WRITE_IMAGE)
-    // layout 4: B's receive diagnostics, XOFF / ARQ / word counters of both boards (B's from its STATUS words 12-19)
-    assign sw[64] = b_stat[12*32 +: 32];             // B receiver histogram {pos 0, pos 1-3, pos 4+, after long gap}
-    assign sw[65] = b_stat[13*32 +: 32];             // B receiver last error {gap, pos, 3'b0, last, parity flags}
-    assign sw[66] = b_stat[14*32 +: 32];             // B receiver parity errors per half {hi PAR1, hi PAR0, lo PAR1, lo PAR0}
-    assign sw[67] = b_stat[15*32 +: 32];             // B RX FIFO XOFF events (forward lane paused A)
-    assign sw[68] = b_stat[16*32 +: 32];             // B transmitter {timeouts, rewinds}
-    assign sw[69] = b_stat[17*32 +: 32];             // B receiver {NAKs requested, packets discarded}
-    assign sw[70] = b_stat[18*32 +: 32];             // B CMD packets received (compare with sw[43])
-    assign sw[71] = b_stat[19*32 +: 32];             // B words received (forward lane, real words)
-    assign sw[72] = l_xoff;                          // A RX FIFO XOFF events (backward lane paused B)
-    assign sw[73] = {l_disc[31:16], l_retx[31:16]};  // A receiver NAKs requested, A transmitter timeouts
-    assign sw[74] = l_rx_words;                      // A words received (backward lane, real words)
-    assign sw[75] = ip_valid ? ip_addr : 32'h0;      // layout 11: the IPv4 address in use (0 = none yet)
-    // layout 5: credit flow control, cursor fast path, palette and READ / FILL / COPY counters
-    assign sw[76] = cr_sent;                         // A CMD words sent to B
-    assign sw[77] = cr_consumed;                     // CMD words B reported as taken (CREDIT packets)
-    assign sw[78] = c_credit_wait;                   // A cycles a CMD packet waited for credit
-    assign sw[79] = {c_cur_sent[15:0], c_sync[15:0]};     // {cursor fast-path packets sent, credit SYNC packets sent}
-    assign sw[80] = b_stat[20*32 +: 32];             // B CMD words taken from its command buffer
-    assign sw[81] = b_stat[21*32 +: 32];             // B {cursor fast-path packets received, palette publishes}
-    assign sw[82] = b_stat[22*32 +: 32];             // B {cursor commands, READ / FILL / COPY operations}
-    assign sw[83] = b_stat[23*32 +: 32];             // B READ / FILL / COPY pixels
-    // layout 6: A's geometry stage
-    assign sw[84] = {10'd0, g_rbusy, g_busy, g_tri_count};    // {render side busy, geometry busy, triangle records since FRAME_BEGIN}
-    assign sw[85] = {29'd0, g_bin_ovf, g_rec_ovf, g_err_stack};   // sticky flags: bin pool / band count overflow, record region overflow (per frame), the vertex core's stack violation
-    assign sw[86] = g_c_quads;                       // quads of the last frame's render stream
-    assign sw[87] = {16'(cr_rs_sent - cr_rs_consumed), c_rs_pkts[15:0]};   // {render beats in flight to B, RSTREAM packets}
-    // layout 7: B's render engine cycle counters of its last frame (its STATUS words 24-31:
-    // frame, flush, band change, draw change, FS busy, band set-up, stream empty, ROP stall), then A's cumulative cycle
-    // counters (the host takes deltas): geometry side busy, render side (band walk) busy, render beats waiting for B's
-    // credit, a_render stalled by the full render FIFO
-    genvar gp;
-    generate for (gp = 0; gp < 8; gp = gp + 1) begin : g_bperf
-        assign sw[88 + gp] = b_stat[(24 + gp)*32 +: 32];
-    end endgenerate
-    reg [31:0] pa_geom, pa_render, pa_rsfull;
-    always @(posedge clk_sys) begin
-        if (rst_ddr) begin pa_geom <= 0; pa_render <= 0; pa_rsfull <= 0; end
-        else begin
-            if (g_busy) pa_geom <= pa_geom + 1;
-            if (g_rbusy) pa_render <= pa_render + 1;
-            if (rs_v && !rs_r) pa_rsfull <= pa_rsfull + 1;
-        end
-    end
-    assign sw[96] = pa_geom;
-    assign sw[97] = pa_render;
-    assign sw[98] = c_rs_wait;
-    assign sw[99] = pa_rsfull;
-    assign sw[100] = g_c_vis;                        // layout 9: primitive-band visits of A's walk, cumulative (layout 8: culled quads)
-    // layout 10: the geometry side's profile — 13 cumulative counters from a_geom (its comment lists them: loader,
-    // shadow copy, feed, feed's refused reads, vertex core, assembler, vertex waiting for setup, setup, push waiting for the
-    // binner, binner, bin clear, {loads, draws}, primitives into setup), then the dispatcher's idle cycles (no command queued)
-    // and its cycles spent waiting in D_GWAIT for a geometry command
-    generate for (gi = 0; gi < 13; gi = gi + 1) begin : g_aprof
-        assign sw[101 + gi] = g_prof[gi*32 +: 32];
-    end endgenerate
-    assign sw[114] = c_hdr_wait;
-    assign sw[115] = c_gwait;
-    // layout 12: the render side's coarse depth and TRI items, cumulative (a_render): quads culled, quads sent, TRI items sent,
-    // TRI items held back and dropped (no quad followed), TRI items sent for a visit that then sent no quad, blocks lowered
-    generate for (gi = 0; gi < 6; gi = gi + 1) begin : g_cz
-        assign sw[116 + gi] = g_c_cz[gi*32 +: 32];
-    end endgenerate
-    assign sw[122] = g_c_bskip;                      // layout 13: bands the walk left out (nothing binned, no clear), cumulative
-    generate for (gi = 0; gi < STATUS_WORDS; gi = gi + 1) begin : g_vec
-        assign status_vec[gi*32 +: 32] = sw[gi];
-    end endgenerate
+    // ---------------- status: uptime, the core's own cycle counters, the STATUS vector ----------------
+    wire [31:0] uptime_ms, pa_geom, pa_render, pa_rsfull, m_cwait, m_wwait, m_rwsw;
+    bac_uptime #(.CLK_HZ(CLK_HZ)) u_uptime (.clk_sys(clk_sys), .rst_pre(rst_s1), .uptime_ms(uptime_ms));
+    bac_prof u_prof (.clk_sys(clk_sys), .rst_pre(rst_d1),
+        .g_busy(g_busy), .g_rbusy(g_rbusy), .rs_v(rs_v), .rs_r(rs_r),
+        .app_en(app_en), .app_rdy(app_rdy), .app_wdf_wren(app_wdf_wren), .app_wdf_rdy(app_wdf_rdy), .app_cmd(app_cmd),
+        .pa_geom(pa_geom), .pa_render(pa_render), .pa_rsfull(pa_rsfull),
+        .m_cwait(m_cwait), .m_wwait(m_wwait), .m_rwsw(m_rwsw));
+    bac_status #(.BUILD_ID(BUILD_ID), .RING_LOG2(RING_LOG2), .VS_NSC(VS_NSC), .VS_NINT(VS_NINT),
+                                              .VS_INT_DIV(VS_INT_DIV)) u_stat (
+        .uptime_ms(uptime_ms),
+        .ip_leased(ip_leased), .ip_valid(ip_valid), .dhcp_state(dhcp_state), .phyad(phyad), .idelay_tap(idelay_tap),
+        .adv1000(adv1000), .rxdly(rxdly), .link_ok(link_ok), .host_valid(host_valid), .mdio_init_done(mdio_init_done),
+        .duplex(duplex), .link_up(link_up), .calib_done(calib_done), .speed(speed), .bmsr(bmsr), .physr(physr), .cnt(cnt),
+        .mdio_polls(mdio_polls), .snap_age(snap_age), .ip_addr(ip_addr),
+        .exp_seq(exp_seq), .c_acc(c_acc), .c_dup(c_dup), .c_gap(c_gap), .c_full(c_full), .c_bad(c_bad), .c_ack(c_ack),
+        .q_used(q_used), .c_cmds(c_cmds), .c_errs(c_errs), .last_err(last_err), .last_err_seq(last_err_seq),
+        .mt_last(mt_last), .c_fwd(c_fwd), .c_hdr_wait(c_hdr_wait), .c_gwait(c_gwait), .c_sent(c_sent), .c_dropped(c_dropped),
+        .b_stat(b_stat), .b_alive(b_alive), .l_eye(l_eye), .l_phase(l_phase), .l_train_cnt(l_train_cnt),
+        .l_guard_fail(l_guard_fail), .l_tx_enabled(l_tx_enabled), .l_training(l_training), .l_far_up(l_far_up),
+        .l_trained(l_trained), .l_lock(l_lock), .c_bev(c_bev), .c_bstat(c_bstat), .l_crc(l_crc), .l_par(l_par),
+        .l_disc(l_disc), .l_retx(l_retx), .linkctl(linkctl), .l_parmap(l_parmap), .l_drops(l_drops), .l_frm(l_frm),
+        .l_xoff(l_xoff), .l_rx_words(l_rx_words), .l_diag(l_diag),
+        .cr_sent(cr_sent), .cr_consumed(cr_consumed), .c_credit_wait(c_credit_wait), .c_cur_sent(c_cur_sent), .c_sync(c_sync),
+        .g_rbusy(g_rbusy), .g_busy(g_busy), .g_bin_ovf(g_bin_ovf), .g_rec_ovf(g_rec_ovf), .g_err_stack(g_err_stack),
+        .g_tri_count(g_tri_count), .g_c_quads(g_c_quads), .cr_rs_sent(cr_rs_sent), .cr_rs_consumed(cr_rs_consumed),
+        .c_rs_pkts(c_rs_pkts), .c_rs_wait(c_rs_wait), .g_c_vis(g_c_vis), .g_c_bskip(g_c_bskip),
+        .g_prof(g_prof), .g_c_cz(g_c_cz), .g_prof_su(g_prof_su),
+        .pa_geom(pa_geom), .pa_render(pa_render), .pa_rsfull(pa_rsfull), .m_cwait(m_cwait), .m_wwait(m_wwait), .m_rwsw(m_rwsw),
+        .status_vec(status_vec));
 
     generate if (JTAG_STATUS) begin : g_jtag
         // JTAG USER1 frame: {seq, status_vec (MSB = word STATUS_WORDS-1), seq, A5}, see tools/a_status_jtag.tcl

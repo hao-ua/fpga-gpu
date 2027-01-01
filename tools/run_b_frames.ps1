@@ -1,4 +1,4 @@
-# run_b_frames.ps1 — tb_b_render at the board's options on STORED study frames (tools/gen/<frame>_params.hex, _stream.hex,
+# run_b_frames.ps1 — tb_b_render at the board's options on STORED frames (tools/gen/<frame>_params.hex, _stream.hex,
 # _ddr.hex, _expect.hex, _expect_ds.hex: a frame of tools/b_ref.py kept under its own prefix), with the bench's profiles;
 # one compile per tag, every further frame on the same snapshot. Bit-exact compare + the frame's cycles per run.
 #   powershell -File tools/run_b_frames.ps1 -Tag _x -Frames hid3,vis3,qmod [-Defines TB_NWARP8,TB_BOARD,PROF] [-Plus NOGAP,WFILL,TMUSTAT] [-NoCompile]
@@ -24,6 +24,6 @@ foreach ($f in @($Frames -split ',')) {
   $first = $false
   & powershell @a *> $log
   "=== $f $Tag"
-  Select-String -Path $log -Pattern "COMPILE|ELAB|TB_PASS|TB_FAIL|frame done|perf frame|PROF|WFILL warp life|WFILL warps started|TMUSTAT run|errors =|fatal|ERROR" | ForEach-Object { $_.Line }
+  Select-String -Path $log -Pattern "COMPILE|ELAB|TB_PASS|TB_FAIL|frame done|perf frame|PROF|WFILL warp life|WFILL warps started|TMUSTAT run|TMUSTAT requests|errors =|fatal|ERROR" | ForEach-Object { $_.Line }
 }
 "RUN_B_FRAMES_DONE $Tag"

@@ -1,8 +1,8 @@
 # a_status_jtag.tcl — read board A's status vector over JTAG (BSCANE2 USER1, link_status_jtag).
 #   vivado -mode batch -nojournal -source tools/a_status_jtag.tcl -tclargs <serial> [reads=1] [interval_s=1]
 # Frame (LSB first on TDO): {MAGIC=A5, seq, status_vec (word 0 first), seq}; status_vec = STATUS_WORDS
-# (123, layout 13; 122 on builds of layout 12, 116 on layout 11: read when the longer frame does not check) x 32 bits, the
-# same words as the STATUS datagram (src/rtl/top/board_a_core.sv, host/fb/fbproto.py).
+# (149, layout 14; 123 on builds of layout 13, 122 on layout 12, 116 on layout 11: read when the longer frame does not
+# check) x 32 bits, the same words as the STATUS datagram (src/rtl/top/board_a_core.sv, host/fb/fbproto.py).
 if {[llength $argv] < 1} { puts "usage: -tclargs <target-serial> [reads=1] [interval_s=1]"; exit 1 }
 set serial [lindex $argv 0]
 set reads  [expr {[llength $argv] > 1 ? [lindex $argv 1] : 1}]
@@ -39,11 +39,14 @@ set names {layout build uptime_ms flags phy rx_ok rx_fcs rx_len rx_ovf rx_er arp
            a_cyc_geom a_cyc_render a_cyc_rs_credit a_cyc_rs_full a_visits
            a_prof_load a_prof_copy a_prof_feed a_prof_fetch_wait a_prof_core a_prof_asm a_prof_vo_stall a_prof_setup
            a_prof_push_stall a_prof_bin a_prof_clear a_prof_loads_draws a_prof_prims a_disp_idle a_disp_gwait
-           a_cz_culled a_cz_quads_sent a_tri_sent a_tri_held a_tri_noquad a_cz_blocks a_bands_skipped}
+           a_cz_culled a_cz_quads_sent a_tri_sent a_tri_held a_tri_noquad a_cz_blocks a_bands_skipped
+           a_su_starve a_su_starve_mid a_su_strm a_su_law a_su_clip a_su_set a_su_back a_su_bbusy a_su_b_dz a_su_b_chain
+           a_su_b_wr a_su_b_push a_su_wwait a_clip_in a_su_rej a_bin_wwait a_geom_other a_pa_wait a_pa_first_wait
+           a_su_nov_feed a_su_nov_core a_su_nov_copy a_su_nov_nodraw a_mig_cmd_wait a_mig_wdf_wait a_mig_rw_sw}
 
 for {set r 0} {$r < $reads} {incr r} {
     set ok 0
-    foreach NW {123 122 116} {
+    foreach NW {149 123 122 116} {
         set N [expr {8 + 8 + $NW * 32 + 8}]
         for {set try 0} {$try < 5 && !$ok} {incr try} {
             scan_ir_hw_jtag 6 -tdi 02
@@ -52,7 +55,9 @@ for {set r 0} {$r < $reads} {incr r} {
             set magic [field $bits 7 0]
             set seq0  [field $bits 15 8]
             set seq1  [field $bits [expr {$N-1}] [expr {$N-8}]]
-            if {$magic == 0xA5 && $seq0 == $seq1 && ($NW == 116 || [field $bits 47 16] >= ($NW == 123 ? 13 : 12))} { set ok 1 }
+            set lay   [field $bits 47 16]
+            if {$magic == 0xA5 && $seq0 == $seq1 &&
+                ($NW == 116 || ($NW == 122 && $lay == 12) || ($NW == 123 && $lay == 13) || ($NW == 149 && $lay >= 14))} { set ok 1 }
         }
         if {$ok} break
     }
@@ -100,6 +105,13 @@ for {set r 0} {$r < $reads} {incr r} {
     }
     # layout 13: the bands the walk left out (FLUSH flags bit 10), cumulative
     if {$NW >= 123} { puts [format "  SKIP bands_left_out=%u" [lindex $w 122]] }
+    # layout 14: where the setup's time goes, cumulative (fbproto.py's STATUS_NAMES describe them), beside the geometry-busy
+    # cycles they are shares of
+    if {$NW >= 149} {
+        set line [format "  SETUP a_cyc_geom=%u a_prof_prims=%u" [lindex $w 96] [lindex $w 113]]
+        for {set k 123} {$k < 149} {incr k} { append line [format " %s=%u" [lindex $names $k] [lindex $w $k]] }
+        puts $line
+    }
     if {$r < $reads - 1} { after [expr {int($ival * 1000)}] }
 }
 close_hw_target

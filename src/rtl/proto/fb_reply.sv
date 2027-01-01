@@ -52,9 +52,21 @@ module fb_reply #(
     wire        go_r    = any_r & s_req[pick_r];
     wire [15:0] p_len   = s_len[pick_r*16 +: 16];
     wire [15:0] p_words = (p_len + 16'd3) >> 2;
-    wire [RF_AW+1:0] free = (1 << RF_AW) - rf_wcount;
 
+    // "the FIFO has room for the whole datagram", per source and REGISTERED: descriptor (4 words) + payload words
+    // against the FIFO's count in the same cycle, plus the word being written in it (the count shows that one a cycle
+    // later). A source's length is stable while it requests, the pick used in R_IDLE is last cycle's, and no word is
+    // written from R_IDLE, so the flag read there is exact or one cycle late after a word left the FIFO. Without it
+    // the length -> word count -> compare with the FIFO's room would end at the enables of every register a
+    // datagram's start loads.
     genvar g;
+    reg  [NS-1:0]    fit_r;
+    wire [RF_AW+1:0] used = rf_wcount + rf_wen;
+    generate for (g = 0; g < NS; g = g + 1) begin : g_fit
+        wire [16:0] need = ({1'b0, s_len[g*16 +: 16]} + 17'd19) >> 2;        // ceil(len / 4) + 4
+        always @(posedge clk) fit_r[g] <= ({1'b0, used} + need) <= (1 << RF_AW);
+    end endgenerate
+
     generate for (g = 0; g < NS; g = g + 1) begin : g_rdy
         assign s_ready[g] = ((st == R_PAY) || (st == R_DROP && wi != nw)) && (cur == g);
     end endgenerate
@@ -68,7 +80,7 @@ module fb_reply #(
             R_IDLE: if (go_r) begin
                 if (!host_valid) begin
                     cur <= pick_r; len <= p_len; nw <= p_words; wi <= 0; st <= R_DROP;
-                end else if (free >= p_words + 16'd4) begin
+                end else if (fit_r[pick_r]) begin
                     cur <= pick_r; len <= p_len; nw <= p_words; wi <= 0; di <= 0;
                     d_mac <= host_mac; d_ip <= host_ip; d_port <= host_port;
                     wait_c <= 0; st <= R_DESC;

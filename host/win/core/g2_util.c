@@ -99,7 +99,9 @@ static void insert_block(g2_heap *h, int at, uint32_t addr, uint32_t size, int u
     h->n++;
 }
 
-uint32_t g2_heap_alloc(g2_heap *h, uint32_t size, uint32_t align)
+uint32_t g2_heap_alloc(g2_heap *h, uint32_t size, uint32_t align) { return g2_heap_alloc_at(h, size, align, 0); }
+
+uint32_t g2_heap_alloc_at(g2_heap *h, uint32_t size, uint32_t align, uint32_t phase)
 {
     int i;
     if (align < 32) align = 32;
@@ -109,8 +111,8 @@ uint32_t g2_heap_alloc(g2_heap *h, uint32_t size, uint32_t align)
         block *c = &h->b[i];
         uint32_t a, pad;
         if (c->used) continue;
-        a = (c->addr + align - 1) & ~(align - 1);
-        pad = a - c->addr;
+        pad = (phase - c->addr) & (align - 1);
+        a = c->addr + pad;
         if (c->size < pad || c->size - pad < size) continue;
         if (pad) {                                              /* the padding stays a free block in front */
             insert_block(h, i, c->addr, pad, 0);

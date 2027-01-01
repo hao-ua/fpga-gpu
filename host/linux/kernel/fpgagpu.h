@@ -48,6 +48,11 @@ enum { FG_ACKF_NAK = 1, FG_ACKF_FULL = 2 };
 #define FG_ST_B_FRAMES		38		/* board B's vsyncs since its reset */
 #define FG_ST_LINK_FLAGS	42
 #define FG_ST_B_STATUS_PKTS	45		/* board B's STATUS packets board A has had since its own reset */
+#define FG_ST_HEAP_LO		71		/* a one-chip design's heap, bytes: its first address */
+#define FG_ST_HEAP_HI		72		/* and the address after its last */
+/* FG_ST_FLAGS bit 29: one chip holds both boards' sides ("board A" is then its geometry side, "board B" its pixel
+ * side), in one memory with one heap for both */
+#define FG_ONE_CHIP(f)		(((f) >> 29) & 1u)
 #define FG_LINK_B_ALIVE(f)	((f) & 1u)
 #define FG_LINK_TRAINED(f)	(((f) >> 2) & 1u)
 
@@ -191,6 +196,8 @@ struct fg_kms {
 #define FG_HANDLES		1024		/* entries in board A's / B's buffer table and B's image table */
 struct fg_mem {
 	struct mutex lock;
+	bool one_chip;				/* one memory: heap_b serves both sides, heap_a is not used */
+	u32 scanout;				/* the address of the display's scanout image, below heap_b */
 	struct drm_mm heap_a, heap_b;		/* byte addresses in each board's DDR */
 	DECLARE_BITMAP(a_buf, FG_HANDLES);	/* table entries in use */
 	DECLARE_BITMAP(b_buf, FG_HANDLES);
@@ -206,6 +213,7 @@ struct fg_bo {
 	u16 width, height, pitch;		/* images: level 0 */
 	u8 levels, layers;			/* images */
 	bool created;				/* CREATE_* was sent: DESTROY it when freed */
+	bool shown;				/* a PRESENT showed it: the display may read it a while after the next one */
 	u64 size;				/* the bytes the board object covers */
 	struct drm_mm_node node;		/* its range in the board heap (none for an alias) */
 	struct fg_bo *alias_of;			/* an image described over this other image's memory (held) */
@@ -237,6 +245,9 @@ struct fpgagpu_device {
 						 * it had in board memory */
 	wait_queue_head_t pass_wq;
 	u32 fence_id;				/* the id in the next FENCE body */
+	u32 fence_last;				/* under submit_lock: the newest FENCE sent, */
+	bool fence_sent;			/* whether there is one, */
+	bool fence_behind;			/* and whether commands went out after it */
 	u32 read_tag;				/* the tag of the last READ request */
 	spinlock_t free_lock;
 	struct list_head bo_free;		/* BOs whose memory goes back once DESTROY is sent */
@@ -255,9 +266,10 @@ void fg_kms_board_lost(struct fpgagpu_device *fdev);
 void fg_bo_recreate(struct fpgagpu_device *fdev, unsigned int lost, unsigned int *done, unsigned int *failed);
 int fpgagpu_open(struct drm_device *drm, struct drm_file *file);
 
-int fg_mem_init(struct fpgagpu_device *fdev);
-void fg_mem_fini(struct fpgagpu_device *fdev);
+void fg_mem_init(struct fpgagpu_device *fdev);
+int fg_mem_heaps(struct fpgagpu_device *fdev, const u32 *st, u32 n);
 int fg_mem_alloc(struct fpgagpu_device *fdev, struct fg_bo *bo, u64 size);
+void fg_mem_free_handle(struct fpgagpu_device *fdev, struct fg_bo *bo);
 void fg_mem_free(struct fpgagpu_device *fdev, struct fg_bo *bo);
 u64 fg_image_bytes(u8 format, u16 width, u16 height, u16 pitch, u8 levels, u8 layers, bool vol, u8 samples_log2);
 int fg_format_bpp(u8 format);
@@ -269,6 +281,7 @@ static inline struct fg_bo *to_fg_bo(struct drm_gem_object *obj)
 	return obj->funcs == &fg_bo_funcs ? container_of(obj, struct fg_bo, base) : NULL;
 }
 void fg_bo_free_work(struct work_struct *work);
+int fg_send_fence(struct fpgagpu_device *fdev, u32 *fence);
 int fpgagpu_ioctl_bo_create(struct drm_device *drm, void *data, struct drm_file *file);
 int fpgagpu_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file);
 int fpgagpu_ioctl_wait(struct drm_device *drm, void *data, struct drm_file *file);

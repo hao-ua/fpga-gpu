@@ -139,7 +139,7 @@ foreach ($a in $Arch) {
         Link $a @("$b\d3d8\d3d8_test.o", "$b\d3d8\d3d8.dll") "$b\d3d8\d3d8_test.exe" @('-Wl,--enable-stdcall-fixup', '-lgdi32', '-luser32')
     }
     if (Want 'tests') {
-        foreach ($t in 'g2_parity', 'g2_cube', 'g2_soak') {
+        foreach ($t in 'g2_parity', 'g2_cube', 'g2_soak', 'g2_group_test') {
             Compile $a "$root\tests\$t.c" "$b\tests\$t.o" ($cflags + "-I$root\tests") $false
             Link $a (@("$b\tests\$t.o") + $core) "$b\$t.exe" $syslibs
         }

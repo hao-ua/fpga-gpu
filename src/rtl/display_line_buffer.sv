@@ -1,19 +1,17 @@
 // display_line_buffer: small dual-clock ping/pong LINE buffer between the
-// (linear) display_reader (ui_clk producer) and display_out (pixel_clk
-// consumer). Replaces the 32-line tile-row buffer now that the framebuffer is
-// LINEAR scanline order: DRAM -> line buffer -> HDMI. Each slot holds ONE
-// scanline; N_LINES slots ping/pong. ~N_LINES*MAX_BURSTS_PER_LINE*256b BRAM
-// (16*160 = 2560 x 256b ~ 18 RAMB36 at 1280-wide, vs ~73 for the 64-line
-// tile-row buffer). N_LINES=16 gives ample read-ahead so the reader can burst
-// then yield the MEMORY arbiter to the renderer/TMU between refills.
+// (linear) scan reader (ui_clk producer) and the display output (pixel_clk
+// consumer): DRAM -> line buffer -> HDMI. Each slot holds ONE scanline; the
+// N_LINES slots are filled and drained in turn. N_LINES*MAX_BURSTS_PER_LINE
+// rows of 256 bits in block RAM: the read-ahead that covers the memory's
+// waits, so the reader can burst and then yield the memory arbiter.
 //
-// CDC: each slot has a 1-bit ownership toggle crossed by a 2FF synchronizer
-// (proven scheme from the tile-row buffer) — metastability-safe for any N_LINES.
+// CDC: each slot has a 1-bit ownership toggle crossed by a 2FF synchronizer —
+// metastability-safe for any N_LINES.
 //   slot i FULL (consumer may read) when wr_fill[i] != rd_drain[i]
 //   slot i FREE (producer may write) when wr_fill[i] == rd_drain[i]
 `timescale 1ns/1ps
 module display_line_buffer #(
-    parameter int N_LINES             = 16,       // ping/pong line slots (>=8)
+    parameter int N_LINES             = 16,       // ping/pong line slots
     parameter int MAX_BURSTS_PER_LINE = 160,      // 1280/8
     parameter int MAX_PIXELS_PER_LINE = 1280
 )(

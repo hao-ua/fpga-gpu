@@ -62,7 +62,7 @@ module link_arq_rx #(
     always @(posedge clk) if (in_valid) buf_ram[wt] <= {in_hdr, in_cnt2, in_last, in_data};
     // the read in its own block with the same enable as the read side below: inside that block (with its reset branch
     // and the other registers) Vivado finds ram_style block "infeasible" and builds 2 K x 67 from 2880 LUTRAMs
-    // (3858 LUT out of context, against 196 LUT + 4 RAMB36 this way)
+    // instead of 4 RAMB36
     always @(posedge clk) if (~rst & (~out_valid | out_ready)) {out_hdr, out_cnt2, out_last, out_data} <= buf_ram[rp];
 
     reg [7:0]  expected = 0;

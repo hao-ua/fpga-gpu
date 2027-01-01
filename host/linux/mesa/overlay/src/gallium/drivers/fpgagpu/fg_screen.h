@@ -3,6 +3,7 @@
 /*
  * fpgagpu: the Gallium screen of the FPGA GPU, two boards on Ethernet driven through the fpgagpu DRM driver
  * (include/drm-uapi/fpgagpu_drm.h). Board A runs the vertex stage, board B the fragment stage and holds the images.
+ * A one-chip design holds both: "board A" and "board B" are then its two sides, and the kernel places every object.
  */
 #ifndef FG_SCREEN_H
 #define FG_SCREEN_H
@@ -66,7 +67,7 @@ struct fg_screen {
 
    /* GET_PARAM at creation */
    uint32_t a_build;
-   uint32_t a_flags;		/* bit 31 the vertex core has no SIN / COS, bit 30 no integer divider */
+   uint32_t a_flags;		/* bit 31 the vertex core has no SIN / COS, bit 30 no integer divider, bit 29 one chip */
    uint32_t b_flags;		/* the same for the fragment core */
    uint32_t link_flags;		/* bit 0 board B alive, bit 2 the board link trained */
    uint32_t status_layout;	/* board A's STATUS layout */

@@ -17,9 +17,68 @@
 module tb_fs2;
     localparam int EXP_W = 7, MAN_W = 16, W = 1 + EXP_W + MAN_W, TW = 4 * W, LW = 16 * W, RW = 16 * TW;
 `ifdef TB_NWARP8
-    localparam int NPARAM = 64, NWARP = 8;                 // -Defines TB_NWARP8: the core with 8 warps (latency-hiding experiments;
-`else                                                      // a value-less define — the .bat wrappers split "NAME=VALUE" at the '=')
+    localparam int NPARAM = 64, NWARP = 8;                 // -Defines TB_NWARP8: the core with 8 warps (a value-less
+`else                                                      // define: the .bat wrappers split "NAME=VALUE" at the '=')
     localparam int NPARAM = 64, NWARP = 4;
+`endif
+    // the core's lanes: -Defines TB_NL4 / TB_NL8 / TB_NL32 (default 16). The reference has 16 lanes: core lane l gets
+    // the inputs of reference lane l mod 16 and must give its results (a lane depends on its own quad only)
+`ifdef TB_NL4
+    localparam int NL = 4;
+`elsif TB_NL8
+    localparam int NL = 8;
+`elsif TB_NL32
+    localparam int NL = 32;
+`else
+    localparam int NL = 16;
+`endif
+    localparam int NQ = NL / 4, QSW = (NL > 16) ? 3 : 2, CLW = NL * W, CRW = NL * TW;
+    // the quarter-rate units per kind: -Defines TB_NSFU1 / 2 / 4, TB_NSC0 / 1 / 2 / 4, TB_NCVT1 / 2 / 4,
+    // TB_NINT0 / 1 / 2 / 4 (default: one per quad), TB_NODIV (no divider)
+`ifdef TB_NSFU1
+    localparam int NSFU = 1;
+`elsif TB_NSFU2
+    localparam int NSFU = 2;
+`elsif TB_NSFU4
+    localparam int NSFU = 4;
+`else
+    localparam int NSFU = -1;
+`endif
+`ifdef TB_NSC0
+    localparam int NSC = 0;
+`elsif TB_NSC1
+    localparam int NSC = 1;
+`elsif TB_NSC2
+    localparam int NSC = 2;
+`elsif TB_NSC4
+    localparam int NSC = 4;
+`else
+    localparam int NSC = -1;
+`endif
+`ifdef TB_NCVT1
+    localparam int NCVT = 1;
+`elsif TB_NCVT2
+    localparam int NCVT = 2;
+`elsif TB_NCVT4
+    localparam int NCVT = 4;
+`else
+    localparam int NCVT = -1;
+`endif
+`ifdef TB_NINT0
+    localparam int NINT = 0;
+`elsif TB_NINT1
+    localparam int NINT = 1;
+`elsif TB_NINT2
+    localparam int NINT = 2;
+`elsif TB_NINT4
+    localparam int NINT = 4;
+`else
+    localparam int NINT = -1;
+`endif
+`ifdef TB_NODIV
+    localparam bit INT_DIV = 1'b0;
+`else
+    localparam bit INT_DIV = 1'b1;
 `endif
     reg clk = 0; always #5 clk = ~clk;
     reg rst = 1;
@@ -27,12 +86,12 @@ module tb_fs2;
     reg         pre_start = 0;                   // +PRE_<k> (1..16): the program fetch ahead of the launch, k cycles before in_start
     reg  [12:0] iram_waddr = 0; reg [63:0] iram_wdata = 0;          // {bank, address}: the bench uses bank 0
     reg  [6:0]  param_idx = 0; reg [TW-1:0] param_data = 0;
-    reg  [1:0]  vw_row = 0, vw_quad = 0; reg [8*W-1:0] vw_data = 0;
-    reg  [15:0] in_active = 16'hFFFF; reg [11:0] in_tslot = 0; reg [3:0] in_front = 0;
+    reg  [1:0]  vw_row = 0; reg [QSW-1:0] vw_quad = 0; reg [8*W-1:0] vw_data = 0;
+    reg  [NL-1:0] in_active = '1; reg [NQ*3-1:0] in_tslot = 0; reg [NQ-1:0] in_front = 0;
     reg         tri_we = 0; reg [2:0] tri_slot = 0, tri_vidx = 0; reg [3*TW-1:0] tri_data = 0; wire tri_ready;
     wire        in_ready, out_valid, out_depthw, out_err, idle, err_stack; wire [1:0] in_warp;
-    reg  [4:0]  out_sel = 0, out_sel2 = 5'd1; wire [TW-1:0] out_row, out_row2; wire [15:0] out_kill;   // even rows / odd rows (STO2)
-    reg  [RW-1:0] out_color; reg [LW-1:0] out_depth;    // gathered row by row from the output store
+    reg  [QSW+2:0] out_sel = 0, out_sel2 = 1; wire [TW-1:0] out_row, out_row2; wire [NL-1:0] out_kill;   // even rows / odd rows (STO2)
+    reg  [CRW-1:0] out_color; reg [CLW-1:0] out_depth;  // gathered row by row from the output store
     wire        tq_v, tq_rdy, tr_v; wire [4:0] tq_samp; wire [1:0] tq_mode; wire [8*W-1:0] tq_uv, tq_zw; wire [LW-1:0] tr_d;   // tq_samp[4] = the bank (0 here)
 `ifdef TB_STO4
     localparam bit STO2 = 1'b0;                  // the 4-micro-op STO
@@ -52,7 +111,8 @@ module tb_fs2;
     localparam int LDVM = 0;                     // the board's (also -Defines TB_LDV0): two issued micro-ops per component
 `endif
     // both extensions (XSFU, XCLAMP) are in the bench's core: the boards build SQRT / RCPM / RSQM, CLAMP is off there
-    shader_core_fs2 #(.EXP_W(EXP_W), .MAN_W(MAN_W), .NWARP(NWARP), .NPARAM(NPARAM), .STO2(STO2), .TEX2(TEX2), .LDV_MODE(LDVM),
+    shader_core_fs2 #(.EXP_W(EXP_W), .MAN_W(MAN_W), .NL(NL), .NSFU(NSFU), .NSC(NSC), .NCVT(NCVT), .NINT(NINT), .INT_DIV(INT_DIV),
+        .NWARP(NWARP), .NPARAM(NPARAM), .STO2(STO2), .TEX2(TEX2), .LDV_MODE(LDVM),
         .XSFU(1'b1), .XCLAMP(1'b1),
 `ifdef TB_QRINF2
         .QR_INF(2),                              // -Defines TB_QRINF2 / TB_QRINF4: two / four quarter-rate micro-ops in flight
@@ -102,32 +162,78 @@ module tb_fs2;
         ib = b[W-1] ? -int'(b[W-2:0]) : int'(b[W-2:0]);
         return (ia > ib) ? ia - ib : ib - ia;
     endfunction
-    function automatic bit close(input [RW-1:0] got, input [RW-1:0] exp, input int tol);
-        for (int k = 0; k < 64; k++)
-            if ($isunknown(got[k*W +: W])) begin if (exp[k*W +: W] != '0) return 1'b0; end
-            else if (ulp_diff(got[k*W +: W], exp[k*W +: W]) > tol) return 1'b0;
+    // the core's lanes against the reference's (core lane l = reference lane l mod 16): vec4s, lane l component c at
+    // [(l*4+c)*W +: W]
+    function automatic bit close(input [CRW-1:0] got, input [RW-1:0] exp, input int tol);
+        for (int k = 0; k < NL*4; k++)
+            if ($isunknown(got[k*W +: W])) begin if (exp[(k % 64)*W +: W] != '0) return 1'b0; end
+            else if (ulp_diff(got[k*W +: W], exp[(k % 64)*W +: W]) > tol) return 1'b0;
         return 1'b1;
     endfunction
+    // ... and scalars, lane l at [l*W +: W]
+    function automatic bit close1(input [CLW-1:0] got, input [LW-1:0] exp, input int tol);
+        for (int l = 0; l < NL; l++)
+            if ($isunknown(got[l*W +: W])) begin if (exp[(l % 16)*W +: W] != '0) return 1'b0; end
+            else if (ulp_diff(got[l*W +: W], exp[(l % 16)*W +: W]) > tol) return 1'b0;
+        return 1'b1;
+    endfunction
+    // the lane modules' register files: scalar register a = {warp, reg, comp} of lane l
+    generate
+        if (NL / 4 == 1) begin : PK
+            function automatic [W-1:0] gpr_peek(input int l, input int a);
+                gpr_peek = dut.LQ[0].u_ln.gpr_peek(l & 3, a);
+            endfunction
+        end else if (NL / 4 == 2) begin : PK
+            function automatic [W-1:0] gpr_peek(input int l, input int a);
+                case (l >> 2)
+                    0: gpr_peek = dut.LQ[0].u_ln.gpr_peek(l & 3, a);
+                    default: gpr_peek = dut.LQ[1].u_ln.gpr_peek(l & 3, a);
+                endcase
+            endfunction
+        end else if (NL / 4 == 4) begin : PK
+            function automatic [W-1:0] gpr_peek(input int l, input int a);
+                case (l >> 2)
+                    0: gpr_peek = dut.LQ[0].u_ln.gpr_peek(l & 3, a);
+                    1: gpr_peek = dut.LQ[1].u_ln.gpr_peek(l & 3, a);
+                    2: gpr_peek = dut.LQ[2].u_ln.gpr_peek(l & 3, a);
+                    default: gpr_peek = dut.LQ[3].u_ln.gpr_peek(l & 3, a);
+                endcase
+            endfunction
+        end else begin : PK
+            function automatic [W-1:0] gpr_peek(input int l, input int a);
+                case (l >> 2)
+                    0: gpr_peek = dut.LQ[0].u_ln.gpr_peek(l & 3, a);
+                    1: gpr_peek = dut.LQ[1].u_ln.gpr_peek(l & 3, a);
+                    2: gpr_peek = dut.LQ[2].u_ln.gpr_peek(l & 3, a);
+                    3: gpr_peek = dut.LQ[3].u_ln.gpr_peek(l & 3, a);
+                    4: gpr_peek = dut.LQ[4].u_ln.gpr_peek(l & 3, a);
+                    5: gpr_peek = dut.LQ[5].u_ln.gpr_peek(l & 3, a);
+                    6: gpr_peek = dut.LQ[6].u_ln.gpr_peek(l & 3, a);
+                    default: gpr_peek = dut.LQ[7].u_ln.gpr_peek(l & 3, a);
+                endcase
+            endfunction
+        end
+    endgenerate
     // register r of warp w as the golden packs it: lane l, component c at [(l*4+c)*W +: W]
-    function automatic [RW-1:0] gpr_of(input int w, input int r);
-        for (int l = 0; l < 16; l++)
+    function automatic [CRW-1:0] gpr_of(input int w, input int r);
+        for (int l = 0; l < NL; l++)
             for (int c = 0; c < 4; c++)
-                gpr_of[(l*4+c)*W +: W] = dut.gpr_peek(l, w*128 + r*4 + c);
+                gpr_of[(l*4+c)*W +: W] = PK.gpr_peek(l, w*128 + r*4 + c);
     endfunction
 
     // the quarter-rate collectors' counts (+QRSTAT) and starts (+QRLOG)
     int qs_n [0:3], qs_w1 [0:3], qs_w2 [0:3], qs_sh [0:3]; int qs_cyc = 0; bit qs_log;
-    wire [3:0] qs_full = {dut.QC[3].full, dut.QC[2].full, dut.QC[1].full, dut.QC[0].full};
-    wire [3:0] qs_wait = {dut.QC[3].waitq, dut.QC[2].waitq, dut.QC[1].waitq, dut.QC[0].waitq};
-    wire [3:0] qs_shw  = {dut.QC[3].sh_w, dut.QC[2].sh_w, dut.QC[1].sh_w, dut.QC[0].sh_w};
+    wire [3:0] qs_full = {dut.u_qc.QC[3].full, dut.u_qc.QC[2].full, dut.u_qc.QC[1].full, dut.u_qc.QC[0].full};
+    wire [3:0] qs_wait = {dut.u_qc.QC[3].waitq, dut.u_qc.QC[2].waitq, dut.u_qc.QC[1].waitq, dut.u_qc.QC[0].waitq};
+    wire [3:0] qs_shw  = {dut.u_qc.QC[3].sh_w, dut.u_qc.QC[2].sh_w, dut.u_qc.QC[1].sh_w, dut.u_qc.QC[0].sh_w};
     initial begin qs_log = $test$plusargs("QRLOG"); for (int c = 0; c < 4; c++) begin qs_n[c] = 0; qs_w1[c] = 0; qs_w2[c] = 0; qs_sh[c] = 0; end end
     always @(posedge clk) if (!rst) begin
         qs_cyc <= qs_cyc + 1;
-        if (qs_log && dut.qr_start) $display("QRLOG %0d %b", qs_cyc, dut.qc_start);
+        if (qs_log && dut.u_qc.qr_start) $display("QRLOG %0d %b", qs_cyc, dut.u_qc.qc_start);
         for (int c = 0; c < 4; c++) begin
-            if (dut.qc_start[c]) qs_n[c] <= qs_n[c] + 1;
-            if (qs_full[c] && !qs_wait[c] && !dut.qc_take[c]) qs_w1[c] <= qs_w1[c] + 1;
-            if (qs_full[c] && qs_wait[c] && !dut.qc_take[c]) qs_w2[c] <= qs_w2[c] + 1;
+            if (dut.u_qc.qc_start[c]) qs_n[c] <= qs_n[c] + 1;
+            if (qs_full[c] && !qs_wait[c] && !dut.u_qc.qc_take[c]) qs_w1[c] <= qs_w1[c] + 1;
+            if (qs_full[c] && qs_wait[c] && !dut.u_qc.qc_take[c]) qs_w2[c] <= qs_w2[c] + 1;
             if (qs_shw[c]) qs_sh[c] <= qs_sh[c] + 1;
         end
     end
@@ -135,8 +241,8 @@ module tb_fs2;
     // the one-cycle results written late (the core's WR_LATE), by path: the 1-cycle path's / the compares'. +WLSTAT
     // prints the counts; tests/fs2_wrlate must produce them (otherwise it tests nothing)
     int wl_one = 0, wl_cmp = 0;
-    always @(posedge clk) if (!rst && dut.x2_valid && dut.x2_lw) begin
-        if (dut.x2_cmp) wl_cmp <= wl_cmp + 1; else wl_one <= wl_one + 1;
+    always @(posedge clk) if (!rst && dut.x2_valid && dut.u_x2.x2_lw) begin
+        if (dut.u_x2.x2_cmp) wl_cmp <= wl_cmp + 1; else wl_one <= wl_one + 1;
     end
 
     initial begin
@@ -173,7 +279,7 @@ module tb_fs2;
         end
         @(posedge clk);
         if ($test$plusargs("DBG"))
-            for (int k = 0; k < 12; k++) $display("DBG tstore entry %0d (slot %0d vidx %0d comp %0d) = %h", k, k >> 5, (k >> 2) & 7, k & 3, dut.TS[0].tmem[k]);
+            for (int k = 0; k < 12; k++) $display("DBG tstore entry %0d (slot %0d vidx %0d comp %0d) = %h", k, k >> 5, (k >> 2) & 7, k & 3, dut.LQ[0].u_ln.tmem[k]);
         // nw warps back to back: the launch rows (two components per pixel, one quad per write) from the golden's
         // built-in rows — row 0 gl_FragCoord.xy, 1 .zw, 2 gl_PointCoord.xy (mu1, mu2), 3 the weights {l2, l1};
         // gl_FrontFacing = row 9 .x of the quad's first pixel; launch with the quads' slots
@@ -181,21 +287,23 @@ module tb_fs2;
         for (int w = 0; w < nw; w++) begin
             while (!in_ready) @(posedge clk);
             for (int r = 0; r < 4; r++)
-                for (int q = 0; q < 4; q++) begin
-                    @(posedge clk); vw_we <= 1; vw_row <= 2'(r); vw_quad <= 2'(q);
-                    pre_start <= (pre_k != 0) && (r*4 + q == 16 - pre_k);   // (write i is 16 - i cycles before in_start)
+                for (int q = 0; q < NQ; q++) begin
+                    int gq; gq = q % 4;                              // the reference's quad
+                    @(posedge clk); vw_we <= 1; vw_row <= 2'(r); vw_quad <= QSW'(q);
+                    pre_start <= (pre_k != 0) && (r*NQ + q == 4*NQ - pre_k);   // (write i is 4 NQ - i cycles before in_start)
                     for (int p = 0; p < 4; p++)
                         case (r)
-                            0: vw_data[p*2*W +: 2*W] <= vary[8][((4*q + p)*4 + 0)*W +: 2*W];
-                            1: vw_data[p*2*W +: 2*W] <= vary[8][((4*q + p)*4 + 2)*W +: 2*W];
-                            2: vw_data[p*2*W +: 2*W] <= vary[10][((4*q + p)*4 + 0)*W +: 2*W];
-                            default: vw_data[p*2*W +: 2*W] <= lam[0][(4*q + p)*2*W +: 2*W];
+                            0: vw_data[p*2*W +: 2*W] <= vary[8][((4*gq + p)*4 + 0)*W +: 2*W];
+                            1: vw_data[p*2*W +: 2*W] <= vary[8][((4*gq + p)*4 + 2)*W +: 2*W];
+                            2: vw_data[p*2*W +: 2*W] <= vary[10][((4*gq + p)*4 + 0)*W +: 2*W];
+                            default: vw_data[p*2*W +: 2*W] <= lam[0][(4*gq + p)*2*W +: 2*W];
                         endcase
                 end
-            @(posedge clk); vw_we <= 0; pre_start <= 0; in_start <= 1; in_active <= 16'(act);
-            for (int q = 0; q < 4; q++) begin
-                in_tslot[q*3 +: 3] <= tslot[0][q*4 +: 3];
-                in_front[q] <= (vary[9][(4*q*4)*W +: W] != '0);
+            @(posedge clk); vw_we <= 0; pre_start <= 0; in_start <= 1;
+            for (int l = 0; l < NL; l++) in_active[l] <= act[l % 16];
+            for (int q = 0; q < NQ; q++) begin
+                in_tslot[q*3 +: 3] <= tslot[0][(q % 4)*4 +: 3];
+                in_front[q] <= (vary[9][(4*(q % 4)*4)*W +: W] != '0);
             end
             @(posedge clk); in_start <= 0;
         end
@@ -204,15 +312,15 @@ module tb_fs2;
             @(posedge clk); cyc++;
             if (out_valid) begin
                 #1;
-                for (int q = 0; q < 4; q++) begin                   // the output store, row by row
+                for (int q = 0; q < NQ; q++) begin                  // the output store, row by row
                     for (int c = 0; c < 4; c += 2) begin            // components c (out_sel) and c + 1 (out_sel2), as the back end reads them
-                        out_sel = {2'(q), 3'(c)}; out_sel2 = {2'(q), 3'(c + 1)}; #1;
+                        out_sel = {QSW'(q), 3'(c)}; out_sel2 = {QSW'(q), 3'(c + 1)}; #1;
                         for (int p = 0; p < 4; p++) begin
                             out_color[((4*q + p)*4 + c)*W +: W]     = out_row[p*W +: W];
                             out_color[((4*q + p)*4 + c + 1)*W +: W] = out_row2[p*W +: W];
                         end
                     end
-                    out_sel = {2'(q), 3'd4}; #1;
+                    out_sel = {QSW'(q), 3'd4}; #1;
                     for (int p = 0; p < 4; p++) out_depth[(4*q + p)*W +: W] = out_row[p*W +: W];
                 end
                 for (int r = 0; r < (outonly ? 0 : 32); r++)
@@ -220,9 +328,10 @@ module tb_fs2;
                         err++; if (err < 8) $display("  warp %0d r%0d got %h\n      exp %h", dut.ol_w, r, gpr_of(dut.ol_w, r), expg[r]);
                     end
                 if (!close(out_color, outc[0], tol)) begin err++; $display("  warp %0d out_color got %h\n            exp %h", dut.ol_w, out_color, outc[0]); end
-                if (out_kill !== kill[0]) begin err++; $display("  warp %0d kill got %h exp %h", dut.ol_w, out_kill, kill[0]); end
+                for (int l = 0; l < NL; l++)
+                    if (out_kill[l] !== kill[0][l % 16]) begin err++; $display("  warp %0d kill got %h exp %h (lane %0d)", dut.ol_w, out_kill, kill[0], l); break; end
                 if (out_depthw !== outzw[0][0]) begin err++; $display("  warp %0d depth written %b exp %b", dut.ol_w, out_depthw, outzw[0][0]); end
-                else if (out_depthw && !close({{(RW-LW){1'b0}}, out_depth}, {{(RW-LW){1'b0}}, outz[0]}, tol)) begin
+                else if (out_depthw && !close1(out_depth, outz[0], tol)) begin
                     err++; $display("  warp %0d depth got %h\n           exp %h", dut.ol_w, out_depth, outz[0]); end
                 if (out_err !== experr[0][0]) begin err++; $display("  warp %0d err %b exp %b", dut.ol_w, out_err, experr[0][0]); end
                 out_ack <= 1; @(posedge clk); out_ack <= 0; nout++;

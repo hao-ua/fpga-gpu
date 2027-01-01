@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 /* Copyright (c) 2026 Dmytro Ivanysh */
 /*
- * fpgagpu: the DRM driver of the FPGA GPU, two FPGA boards that a PC drives over Ethernet.
+ * fpgagpu: the DRM driver of the FPGA GPU, which a PC drives over Ethernet: two FPGA boards (board A the geometry
+ * side, board B the pixel side), or one chip that holds both sides. The chip says so in its STATUS flags and answers as
+ * board A with board B behind it, so "board A" and "board B" below are its two sides.
  *
  * The boards are on no bus the kernel probes, so the module registers a platform device "fpgagpu" and binds its own
  * platform driver to it. Probing opens the UDP transport (fpgagpu_net.c), greets board A, reads both boards' STATUS
@@ -9,6 +11,7 @@
  * While board A does not answer (the boards off, the network not up yet at boot) the module stays loaded and greets
  * it again every few seconds; the DRM device appears once it answers.
  *   modprobe fpgagpu ip=192.168.1.10          board A on this host's network
+ *   modprobe fpgagpu ip=192.168.1.11          the one-chip board (its address without a DHCP lease)
  *   modprobe fpgagpu ip=127.0.0.1             through host/linux/tools/g2_relay.py from a remote host
  */
 #include <linux/kobject.h>
@@ -42,7 +45,7 @@
 
 static char *ip = "192.168.1.10";
 module_param(ip, charp, 0444);
-MODULE_PARM_DESC(ip, "board A's IPv4 address (127.0.0.1 through host/linux/tools/g2_relay.py)");
+MODULE_PARM_DESC(ip, "board A's or the one-chip board's IPv4 address (127.0.0.1 through host/linux/tools/g2_relay.py)");
 
 static ushort port = 5000;
 module_param(port, ushort, 0444);
@@ -186,8 +189,9 @@ static bool fpgagpu_recover(struct fpgagpu_device *fdev, unsigned int lost, unsi
 	unsigned int done = 0, failed = 0;
 	int r;
 
-	dev_warn(dev, "board%s restarted: recovering\n",
-		 lost == (FG_LOST_A | FG_LOST_B) ? "s A and B" : (lost & FG_LOST_A) ? " A" : " B");
+	dev_warn(dev, "%s restarted: recovering\n",
+		 fdev->mem.one_chip ? "the board" : lost == (FG_LOST_A | FG_LOST_B) ? "boards A and B" :
+		 (lost & FG_LOST_A) ? "board A" : "board B");
 	mutex_lock(&fdev->submit_lock);
 	r = fg_net_recover(&fdev->net, lost, restarts, ATTACH_HELLO_MS);
 	if (r) {
@@ -239,8 +243,8 @@ static void fpgagpu_on_lost(struct fg_net *n)
 	mod_delayed_work(fg_wq, &fdev->watch_work, 0);
 }
 
-/* greets board A; once it answers: the display and the DRM device (render node, card, console). -EAGAIN: no answer
- * (the boards are off, or the network is not up yet) */
+/* greets board A; once it answers: the heaps, the display and the DRM device (render node, card, console). -EAGAIN: no
+ * answer (the boards are off, or the network is not up yet) */
 static int fpgagpu_attach(struct fpgagpu_device *fdev)
 {
 	struct device *dev = fdev->drm.dev;
@@ -252,15 +256,26 @@ static int fpgagpu_attach(struct fpgagpu_device *fdev)
 	if (r)
 		return -EAGAIN;
 	w = kmalloc_array(FG_STATUS_WORDS, sizeof(u32), GFP_KERNEL);
-	if (w && !fg_net_status(&fdev->net, w, FG_STATUS_WORDS, &got, NULL, STATUS_TIMEOUT_MS) &&
-	    got > FG_ST_LINK_FLAGS)
+	if (!w)
+		return -ENOMEM;
+	if (fg_net_status(&fdev->net, w, FG_STATUS_WORDS, &got, NULL, STATUS_TIMEOUT_MS) || got <= FG_ST_LINK_FLAGS) {
+		dev_warn_once(dev, "no STATUS from %s:%u\n", ip, port);
+		kfree(w);
+		return -EAGAIN;				/* it says where the heaps are */
+	}
+	r = fg_mem_heaps(fdev, w, got);
+	if (!r && fdev->mem.one_chip)
+		dev_info(dev, "one-chip build %u, STATUS layout %u, flags %08x, pixel side %08x; heap 0x%08x - 0x%08x; round trip %u us\n",
+			 w[FG_ST_BUILD], w[FG_ST_LAYOUT], w[FG_ST_FLAGS], w[FG_ST_B_FLAGS], w[FG_ST_HEAP_LO],
+			 w[FG_ST_HEAP_HI], fg_net_rtt_us(&fdev->net));
+	else if (!r)
 		dev_info(dev, "board A build %u, STATUS layout %u, flags %08x; board B flags %08x; link %s, B %s; round trip %u us\n",
 			 w[FG_ST_BUILD], w[FG_ST_LAYOUT], w[FG_ST_FLAGS], w[FG_ST_B_FLAGS],
 			 FG_LINK_TRAINED(w[FG_ST_LINK_FLAGS]) ? "trained" : "NOT trained",
 			 FG_LINK_B_ALIVE(w[FG_ST_LINK_FLAGS]) ? "alive" : "NOT alive", fg_net_rtt_us(&fdev->net));
-	else
-		dev_warn(dev, "no STATUS from %s:%u\n", ip, port);
 	kfree(w);
+	if (r)
+		return r;
 
 	r = fg_kms_init(fdev);
 	if (r)
@@ -314,9 +329,7 @@ static int fpgagpu_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&fdev->watch_work, fpgagpu_watch_work);
 	mutex_init(&fdev->bo_lock);
 	INIT_LIST_HEAD(&fdev->bo_list);
-	r = fg_mem_init(fdev);
-	if (r)
-		return r;
+	fg_mem_init(fdev);
 
 	r = fg_net_init(&fdev->net, &pdev->dev, ip, port);
 	if (r)
@@ -342,9 +355,11 @@ static void fpgagpu_remove_device(struct platform_device *pdev)
 
 	cancel_delayed_work_sync(&fdev->attach_work);
 	if (fdev->attached) {
+		flush_work(&fdev->free_work);			/* the closed objects off the boards, and what used them done */
 		drm_dev_unplug(&fdev->drm);			/* the watch work does nothing from here on */
 		drm_atomic_helper_shutdown(&fdev->drm);
 		fg_kms_fini(fdev);
+		flush_work(&fdev->free_work);			/* it uses the transport */
 	}
 	fg_net_fini(&fdev->net);				/* its receive thread can no longer queue the watch work */
 	cancel_delayed_work_sync(&fdev->watch_work);
@@ -402,7 +417,7 @@ static int __init fpgagpu_init(void)
 {
 	int r;
 
-	fg_wq = alloc_workqueue("fpgagpu", 0, 0);
+	fg_wq = alloc_workqueue("fpgagpu", WQ_UNBOUND, 0);	/* its work waits for the network */
 	if (!fg_wq)
 		return -ENOMEM;
 	r = platform_driver_register(&fpgagpu_platform_driver);

@@ -1,24 +1,37 @@
 // a_vertex — board A's vertex stage: the vertex core shader_core_vs2 with its front end —
 //   vtx_feed (index fetch, vertex cache, attribute gather into the core's lanes, warp launch, reference stream),
-//   vtx_rbuf (the finished warps' rows copied into a lane-banked result buffer of NSLOT slots, reference counts) and
+//   vtx_rbuf (the finished warps' rows copied into a four-bank result buffer of NSLOT slots, reference counts) and
 //   vtx_asm (TRIANGLES / STRIP / FAN from the reference stream, vertices read from the buffer and presented on
 //   the setup stage's vertex interface, a_setup). One DDR read master (a mem_arb read port). Draw state the setup stage
 //   needs (viewport, cull, varmask) is the caller's.
 //   DRAW OVERLAP: draws do not wait for each other. dr_start is taken when dr_ok: the
 //   feed's issue side is idle, the assembler's draw FIFO has room, no warp of the draw's PARITY (dr_bank, alternating per
 //   draw) is still in the core (that parity's uniform / descriptor banks are free again: the draw before the previous one
-//   has retired), and no copy runs. The UNIFORMS the host writes (param_*) go to a shadow (256 vec4 in block RAM, dirty
-//   bits) and, at a draw's start, the entries changed since the bank was last filled (dirty since this draw ∪ dirty since
-//   the previous one) are copied into the core's bank of the draw's parity (a few cycles; all 256 after reset, where the
+//   has retired), and no copy runs. The UNIFORMS the host writes (param_*) go to a shadow (256 vec4 in block RAM, a
+//   dirty bit per 4) and, at a draw's start, the groups changed since the bank was last filled (dirty since this draw ∪ dirty
+//   since the previous one) are copied into the core's bank of the draw's parity (a few cycles; all 256 after reset, where the
 //   shadow is zero: ES 2.0's initial uniform value), then the feed starts the draw. The program (iram) is loaded between
 //   draws with the stage drained.
+//   The module is a frame: the sub-modules, the parts av_ucopy (the uniform shadow and its copy), av_draw (draw
+//   admission, the taken draw) and av_stat (the busy line, the profile taps), and the wires between them.
 `default_nettype none
 module a_vertex #(
     parameter int EXP_W = 7, MAN_W = 16,
     parameter int NWARP = 4,
-    parameter int NSLOT = 16,                    // result slots (>= the core's warps + the assembler's held references + the forming warp)
+    parameter int NL = 16,                       // the vertex core's lanes per warp = vertices per warp and result slot (4, 8, 16
+                                                 // or 32: that many four-lane modules x 4; shader_core_vs2 NL)
+    parameter int NSFU = -1,                     // the vertex core's quarter-rate units per kind (shader_core_vs2 NSFU, NSC,
+    parameter int NSC  = -1,                     // NCVT, NINT: -1 = one per lane module, 0 = none where the compiler lowers
+    parameter int NCVT = -1,                     // the kind's operations)
+    parameter int NINT = -1,
+    parameter bit INT_DIV = 1'b1,                // the vertex core's integer divider (shader_core_vs2 INT_DIV)
+    parameter int NSLOT = 16,                    // result slots (>= the core's warps + the assembler's held references + the forming warp);
+                                                 // the buffer holds NSLOT x NL vertices
+    parameter int REF_FD = 128,                  // references the feed may run ahead of the assembler (the assembler's queue,
+                                                 // a power of 2): enough for the warps behind them to fill and finish
     parameter int NVEC = 8,
-    parameter int NATTR = 16, NPARAM = 256, IRAM_DEPTH = 4096
+    parameter int NATTR = 16, NPARAM = 256, IRAM_DEPTH = 4096,
+    parameter bit ADD3 = 1'b1                    // the core's adders in 3 stages (shader_core_vs2 ADD3)
 )(
     input  wire        clk, rst,
     // program (between draws, the stage drained) / uniforms (the shadow: any time no copy runs)
@@ -73,69 +86,46 @@ module a_vertex #(
     output wire [4*(EXP_W+MAN_W+1)-1:0] pa_pos,
     output wire        pa_first,
     // profile taps (STATUS layout 10, a_geom's cycle counters): the feed busy, the core not idle, the assembler busy
-    output wire        prof_feed, prof_core, prof_asm
+    output wire        prof_feed, prof_core, prof_asm,
+    // what the stage is doing, for the cycles the setup has no vertex (STATUS layout 14): 0 the feed alone is busy (index /
+    // attribute fetch, nothing in the core), 1 the core computes and no warp of it is finished, 2 a finished warp is
+    // being copied out of the core
+    output wire [2:0]  prof_vx
 );
     localparam int W = 1 + EXP_W + MAN_W, TW = 4*W, SW = $clog2(NSLOT), PAW = $clog2(NPARAM);
+    localparam int LNW = $clog2(NL);                                 // a lane of the core's warp
+    // ================================================================ the parts and the sub-modules
+    // feed <-> core: the attribute writes into the forming warp, the warp start; the core's finished rows to the buffer
     wire        va_we, in_ready, in_start, in_bank, c_out_valid, c_out_ack, c_idle, c_err;
-    wire [3:0]  va_lane, va_idx; wire [4*W-1:0] va_data; wire [15:0] in_active; wire [1:0] in_warp;
-    wire [6:0]  c_out_sel; wire [16*W-1:0] c_out_row; wire [NWARP-1:0] busy_warps;
-    // ---- the uniform shadow and its copy into the core's banks
-    (* ram_style = "block" *) reg [TW-1:0] ushadow [0:NPARAM-1];
-    initial for (int k = 0; k < NPARAM; k++) ushadow[k] = '0;      // ES 2.0: uniforms are 0 until set
-    reg [NPARAM-1:0] dirty_cur, dirty_prev, cmask;
-    reg  cp_run, cp_rd; reg [PAW-1:0] cp_idx; reg cbank; reg [TW-1:0] cp_q;
-    // the copy's second stage (timing: the BRAM's latch straight to the 16 lane banks' DI is too slow): cp_q2 is the
-    // BRAM's output register; a third, fabric stage cp_q3 (timing at 120 MHz: the 16 lanes' uniform copies are spread
-    // over the die, the route alone from the BRAM's output register fills the cycle): the write lands two cycles after
-    // the read
-    reg  cp_rd2, cp_rd3; reg [PAW-1:0] cp_idx2, cp_idx3; reg [TW-1:0] cp_q2, cp_q3;
-    reg  dpar;                                   // the parity the next draw gets
-    reg  f_start, f_ps, f_indexed, f_u8; reg [29:0] f_idx_base; reg [31:0] f_first, f_count; reg [7:0] f_vm;   // the taken draw, held for the feed
-    reg  [PAW-1:0] cm_idx; reg cm_any;
-    always @* begin cm_any = 1'b0; cm_idx = '0; for (int k = NPARAM-1; k >= 0; k--) if (cmask[k]) begin cm_any = 1'b1; cm_idx = PAW'(k); end end
-    always @(posedge clk) begin
-        if (param_we) ushadow[param_idx] <= param_data;
-        cp_q <= ushadow[cm_idx];
-        cp_q2 <= cp_q;
-        cp_q3 <= cp_q2;
-    end
-    wire f_issue_idle, f_dcopy_busy, a_dq_full;
-    reg [NWARP-1:0] wpar;                        // each core warp slot's draw parity
-    wire par_busy = |(busy_warps & ~(wpar ^ {NWARP{dpar}}));   // a warp of the next draw's parity still runs
-    assign copy_busy = cp_run | f_dcopy_busy;
-    assign dr_ok = f_issue_idle & ~a_dq_full & ~par_busy & ~cp_run & ~f_dcopy_busy & ~f_start;
-    always @(posedge clk) begin
-        if (rst) begin
-            dirty_cur <= '1; dirty_prev <= '0; cmask <= '0; cp_run <= 1'b0; cp_rd <= 1'b0; cp_rd2 <= 1'b0; cp_rd3 <= 1'b0; dpar <= 1'b0; f_start <= 1'b0; wpar <= '0;
-        end else begin
-            f_start <= 1'b0;
-            cp_rd2 <= cp_rd; cp_idx2 <= cp_idx; cp_rd3 <= cp_rd2; cp_idx3 <= cp_idx2;
-            if (param_we) dirty_cur[param_idx] <= 1'b1;
-            if (dr_start && dr_ok) begin                             // the draw is taken: its uniforms into bank dpar
-                cmask <= dirty_cur | dirty_prev; dirty_prev <= dirty_cur; dirty_cur <= param_we ? (NPARAM'(1) << param_idx) : '0;
-                cbank <= dpar; dpar <= ~dpar; cp_run <= 1'b1; cp_rd <= 1'b0;
-                f_ps <= (dr_mode == 3'd3); f_indexed <= dr_indexed; f_u8 <= dr_u8; f_idx_base <= dr_idx_base; f_first <= dr_first; f_count <= dr_count; f_vm <= dr_varmask;
-            end else if (cp_run) begin
-                // one entry per cycle: the read is issued this cycle (cp_q lands with cp_rd / cp_idx next cycle, cp_q2 with
-                // cp_rd2 / cp_idx2 the cycle after, cp_q3 with cp_rd3 / cp_idx3 one more = the core's write)
-                cp_rd <= cm_any; cp_idx <= cm_idx;
-                if (cm_any) cmask[cm_idx] <= 1'b0;
-                else if (!cp_rd && !cp_rd2 && !cp_rd3) begin cp_run <= 1'b0; f_start <= 1'b1; end   // the last write has landed: start the feed
-            end
-            if (in_start && in_ready) wpar[in_warp] <= in_bank;
-        end
-    end
-    shader_core_vs2 #(.EXP_W(EXP_W), .MAN_W(MAN_W), .NWARP(NWARP), .NPARAM(NPARAM), .NATTR(NATTR), .IRAM_DEPTH(IRAM_DEPTH)) u_core (
+    wire [LNW-1:0] va_lane; wire [3:0] va_idx; wire [4*W-1:0] va_data; wire [NL-1:0] in_active; wire [1:0] in_warp;
+    wire [6:0]  c_out_sel; wire [NL*W-1:0] c_out_row; wire [NWARP-1:0] busy_warps;
+    // the uniform copy -> core: the bank write port; a copy runs, the feed's start
+    wire        cp_rd3; wire [PAW-1:0] cp_idx3; wire [TW-1:0] cp_q3;
+    wire        cp_run, f_start;
+    // the draw: taken in this cycle, its bank, its parameters held for the feed; what admission waits for
+    wire        take, cbank;
+    wire        f_ps, f_indexed, f_u8; wire [29:0] f_idx_base; wire [31:0] f_first, f_count; wire [7:0] f_vm;
+    wire        f_issue_idle, f_dcopy_busy, a_dq_full;
+    // feed -> buffer, assembler: warp launches, slots, the reference stream; the buffer's read bus
+    wire        f_busy, a_busy, launch, alloc, ref_valid, ref_ready, ref_inc, ref_dec, lq_empty, launch_ps;
+    wire [SW-1:0] launch_slot, alloc_slot, ref_slot, ref_dec_slot, rd_slot;
+    wire [LNW-1:0] ref_lane, rd_lane; wire [3:0] rd_vidx; wire need; wire [SW-1:0] need_slot; wire [7:0] launch_varmask;
+    wire [NSLOT-1:0] slot_free, done; wire [4*W-1:0] rb_data;    // the result buffer's read bus
+
+    av_ucopy #(.EXP_W(EXP_W), .MAN_W(MAN_W), .NPARAM(NPARAM)) u_ucopy (.clk, .rst, .param_we, .param_idx, .param_data, .take,
+        .cp_rd3, .cp_idx3, .cp_q3, .cp_run, .f_start);
+    av_draw #(.NWARP(NWARP)) u_draw (.clk, .rst,
+        .dr_start, .dr_mode, .dr_indexed, .dr_u8, .dr_idx_base, .dr_first, .dr_count, .dr_varmask, .dr_ok, .copy_busy, .take,
+        .cp_run, .f_start, .f_issue_idle, .f_dcopy_busy, .a_dq_full, .busy_warps, .in_start, .in_ready, .in_warp, .in_bank,
+        .cbank, .f_ps, .f_indexed, .f_u8, .f_idx_base, .f_first, .f_count, .f_vm);
+    shader_core_vs2 #(.EXP_W(EXP_W), .MAN_W(MAN_W), .NL(NL), .NSFU(NSFU), .NSC(NSC), .NCVT(NCVT), .NINT(NINT), .INT_DIV(INT_DIV),
+                      .NWARP(NWARP), .NPARAM(NPARAM), .NATTR(NATTR), .IRAM_DEPTH(IRAM_DEPTH), .ADD3(ADD3)) u_core (
         .clk, .rst, .iram_we, .iram_waddr, .iram_wdata, .param_we(cp_rd3), .param_bank(cbank), .param_idx(cp_idx3), .param_data(cp_q3),
         .va_we, .va_lane, .va_idx, .va_data, .in_ready, .in_warp, .in_start, .in_bank, .in_active, .busy_warps,
         .out_valid(c_out_valid), .out_ack(c_out_ack), .out_sel(c_out_sel), .out_row(c_out_row), .out_err(c_err),
         .err_stack, .idle(c_idle));
     // the draw's parameters are held for the feed until its copy is done (the dispatcher changes nothing meanwhile: dr_ok is low)
-    wire        f_busy, a_busy, launch, alloc, ref_valid, ref_ready, ref_dec, lq_empty, launch_ps;
-    wire [SW-1:0] launch_slot, alloc_slot, ref_slot, ref_dec_slot, rd_slot;
-    wire [3:0]  ref_lane, rd_vidx, rd_lane; wire [5:0] ref_cnt; wire [7:0] launch_varmask;
-    wire [NSLOT-1:0] slot_free, done; wire [4*W-1:0] rb_data;    // the result buffer's read bus
-    vtx_feed #(.W(W), .NSLOT(NSLOT)) u_feed (.clk, .rst,
+    vtx_feed #(.W(W), .NL(NL), .NSLOT(NSLOT)) u_feed (.clk, .rst,
         .dr_start(f_start), .dr_indexed(f_indexed), .dr_u8(f_u8), .dr_idx_base(f_idx_base), .dr_first(f_first), .dr_count(f_count),
         .dr_bank(cbank), .dr_varmask(f_vm), .dr_ps(f_ps),
         .busy(f_busy), .issue_idle(f_issue_idle), .dcopy_busy(f_dcopy_busy),
@@ -143,20 +133,19 @@ module a_vertex #(
         .r_en, .r_addr, .r_rdy, .r_valid, .rd_data,
         .va_we, .va_lane, .va_idx, .va_data, .in_ready, .in_start, .in_bank, .in_active,
         .launch, .launch_slot, .launch_varmask, .launch_ps, .alloc, .alloc_slot, .slot_free,
-        .ref_valid, .ref_slot, .ref_lane, .ref_ready, .ref_cnt);
-    vtx_rbuf #(.W(W), .NSLOT(NSLOT), .LQ(8)) u_rbuf (.clk, .rst,
+        .ref_valid, .ref_slot, .ref_lane, .ref_ready, .need, .need_slot);
+    vtx_rbuf #(.W(W), .NL(NL), .NSLOT(NSLOT), .LQ(8), .RCW($clog2(REF_FD) + 1)) u_rbuf (.clk, .rst,
         .out_valid(c_out_valid), .out_ack(c_out_ack), .out_sel(c_out_sel), .out_row(c_out_row),
         .launch, .launch_slot, .launch_varmask, .launch_ps, .alloc, .alloc_slot,
-        .ref_inc(ref_valid & ref_ready), .ref_inc_slot(ref_slot), .ref_dec, .ref_dec_slot,
+        .ref_inc, .ref_inc_slot(ref_slot), .ref_dec, .ref_dec_slot,
         .slot_free, .done, .lq_empty, .rd_slot, .rd_vidx, .rd_lane, .rd_data(rb_data));
-    vtx_asm #(.W(W), .NSLOT(NSLOT), .NVEC(NVEC)) u_asm (.clk, .rst,
-        .start(dr_start & dr_ok), .mode(dr_mode), .count(dr_count), .varmask(dr_varmask), .dq_full(a_dq_full), .draw_done, .busy(a_busy),
-        .ref_valid, .ref_slot, .ref_lane, .ref_ready, .ref_cnt,
+    vtx_asm #(.W(W), .NL(NL), .NSLOT(NSLOT), .NVEC(NVEC), .FD(REF_FD)) u_asm (.clk, .rst,
+        .start(take), .mode(dr_mode), .count(dr_count), .varmask(dr_varmask), .dq_full(a_dq_full), .draw_done, .busy(a_busy),
+        .ref_valid, .ref_slot, .ref_lane, .ref_ready, .need, .need_slot,
         .done, .rd_slot, .rd_vidx, .rd_lane, .rd_data(rb_data), .ref_dec, .ref_dec_slot,
         .vo_valid, .vo_ready, .vo_pos, .vo_var, .vo_psize, .vo_prim, .vo_first,
         .vo_la, .pa_req, .pa_req_first, .pa_grant, .pa_valid, .pa_pos, .pa_first);
-    assign dr_busy = f_busy | a_busy | ~lq_empty | ~c_idle | cp_run | f_start;
-    assign prof_feed = f_busy; assign prof_core = ~c_idle; assign prof_asm = a_busy;
-    wire _unused = &{1'b0, c_err};
+    av_stat u_stat (.ref_valid, .ref_ready, .ref_inc, .f_busy, .a_busy, .lq_empty, .c_idle, .c_out_valid, .cp_run, .f_start,
+        .dr_busy, .prof_feed, .prof_core, .prof_asm, .prof_vx);
 endmodule
 `default_nettype wire

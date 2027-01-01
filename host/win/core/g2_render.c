@@ -22,6 +22,7 @@
 #define KEEP_FRAMES 2                   /* frames drawn unchanged after the first before a buffer moves to A, doubled each time it is dropped: uploading a whole buffer is not free */
 #define KEEP_DROPS_MAX 6
 #define MAX_DEAD 1024
+#define DDR_BANKS 32768                 /* bytes after which the DDR's banks repeat: 8 banks of one 4 KB row each */
 #define QUAR_MAX 256                    /* image handles held back after a rename (g2r_image_retire) before they go back to the table */
 
 typedef struct id_entry { uint64_t hash; uint32_t id; } id_entry;
@@ -29,7 +30,8 @@ typedef struct dead_copy { uint32_t off, frame; } dead_copy;    /* frame: the la
 
 struct g2r {
     g2_board *bd;
-    g2_heap *heap_a, *heap_b;
+    g2_heap *heap_a, *heap_b;           /* the same heap when the design has one memory (one_mem) */
+    int one_mem;
     g2_handles h_buf_a, h_buf_b, h_img;
     uint16_t prog_a, prog_b, ring;
     uint32_t prog_a_used, prog_b_used, next_prog;
@@ -49,6 +51,7 @@ struct g2r {
 
     /* the pass */
     int pass_open, pass_draws;
+    int group, held;                    /* draws whose commands may be kept back behind the uploads of the next ones (1: none), and how many are now */
     g2r_target tgt;
     int have_tgt;
     uint32_t cl_flags, cl_depth, cl_stencil, cl_smask, cl_sc[4], cl_c16[4];
@@ -102,12 +105,14 @@ static uint64_t fnv(uint64_t h, const void *p, size_t n)
 g2r *g2r_create(g2_board *bd)
 {
     g2r *r = (g2r *)calloc(1, sizeof *r);
-    uint32_t a, b, rn;
+    uint32_t a, b, rn, ra[2], rb[2];
     if (!r) return NULL;
     r->bd = bd;
     r->skip_fl = -1;
-    r->heap_a = g2_heap_create(G2_HEAP_A, G2_HEAP_A_END);
-    r->heap_b = g2_heap_create(G2_HEAP_B, G2_HEAP_B_END);
+    r->group = g2e_get_int("GPU2_GROUP_DRAWS", 16);
+    r->one_mem = g2_heaps(bd, ra, rb);
+    r->heap_a = g2_heap_create(ra[0], ra[1]);
+    r->heap_b = r->one_mem ? r->heap_a : g2_heap_create(rb[0], rb[1]);
     r->next_id = 1;
     r->next_prog = 1;
     a = g2_heap_alloc(r->heap_a, PROG_A_BYTES, 4096);
@@ -130,8 +135,8 @@ g2r *g2r_create(g2_board *bd)
 void g2r_destroy(g2r *r)
 {
     if (!r) return;
+    if (r->heap_b != r->heap_a) g2_heap_destroy(r->heap_b);
     g2_heap_destroy(r->heap_a);
-    g2_heap_destroy(r->heap_b);
     free(r->pass_free);
     free(r);
 }
@@ -190,7 +195,11 @@ static int image_alloc(g2r *r, uint16_t *handle, uint32_t *base, uint32_t w, uin
     /* board B renders in bands of up to 8 rows and loads and stores every row of the last band (b_rop), also past an image
      * whose height is no multiple of 8: those rows get memory of the image's own, or they would rewrite the next image's
      * bytes, and zero those that fall in the row padding of a pitch wider than the image */
-    a = g2_heap_alloc(r->heap_b, bytes + (((h + 7) & ~7u) - h) * pitch, 32);
+    bytes += (((h + 7) & ~7u) - h) * pitch;
+    /* a band goes back to memory as one burst of colour and one of depth in turn. The DDR's bank is bits 14:12 of the byte address, so a colour and a depth
+     * image that lie a multiple of DDR_BANKS apart open another row of the same bank for every burst. Colour targets start on a multiple of it, depth half way between */
+    if ((usage & G2_USE_RT) && levels == 1 && layers == 1) a = g2_heap_alloc_at(r->heap_b, bytes, DDR_BANKS, fmt == G2_FMT_D24S8 ? DDR_BANKS / 2 : 0);
+    else a = g2_heap_alloc(r->heap_b, bytes, 32);
     if (!a) { g2_handle_free(&r->h_img, hd); return -1; }
     g2_create_image(r->bd, hd, a, w, h, fmt, pitch, origin, levels, layers, 0, usage);
     if (bump) r->id_gen++;
@@ -227,6 +236,8 @@ int g2r_a_build(g2r *r)
     }
     return r->a_build;
 }
+
+int g2r_a_since(g2r *r, int build) { return r->one_mem || g2r_a_build(r) >= build; }
 
 /* STATUS has no build number of board B. On a B with 3D textures a depth counts towards the chain: 1 x 1 x 2 with two levels is legal, and a B without them answers ERR_RANGE */
 int g2r_has_3d(g2r *r)
@@ -552,6 +563,17 @@ static void pass_open(g2r *r)
     g2_frame_begin(r->bd);
     r->pass_open = 1;
     r->pass_draws = 0;
+    r->held = 0;
+    /* The board runs an upload only when its geometry is idle, and a front end uploads before every draw: sent in that order, no draw overlaps the next.
+       A change of vertex program waits for the same idle moment, so the uploads of all draws up to the next change go there, ahead of the draws (g2r_draw).
+       Every buffer write here goes to memory no draw still reads: the ring, a new kept copy, the end of the program buffers */
+    if (r->group > 1) g2_hold(r->bd);
+}
+
+static void release_draws(g2r *r)
+{
+    g2_hold_release(r->bd);
+    r->held = 0;
 }
 
 /* board A's TRI items only in bands where the primitive sends a quad (VS_STATE word 4 bit 29; the last VS_STATE before a FLUSH decides
@@ -837,6 +859,7 @@ void g2r_draw(g2r *r, const g2r_state *s, int mode, uint32_t count, uint32_t fir
     pass_open(r);
     /* A: the program, attributes, uniforms */
     if (r->cur_prog != p) {
+        release_draws(r);
         g2_vs_program(r->bd, r->prog_a, p->vs_off, p->vs_n);
         r->cur_prog = p;
     }
@@ -891,6 +914,7 @@ void g2r_draw(g2r *r, const g2r_state *s, int mode, uint32_t count, uint32_t fir
         }
     }
     g2_draw(r->bd, mode, count, first, indexed, ihandle, ioffset, index_u8);
+    if (++r->held >= r->group) release_draws(r);                /* not a whole frame of one program: the board would wait for it */
     r->pass_draws++;
     r->st.draws++;
 }
@@ -937,33 +961,30 @@ void g2r_stats_tick(g2r *r)
         double dt = (now - t0) / 1000.0, n = (double)(r->st.frames - s0.frames);
         g2_get_counters(r->bd, &c);
         if (n > 0 && g2_status(r->bd, st, NULL) == 0) {
-            /* the boards' cycle counters in ms: both boards run clk_sys at GPU2_CLK_MHZ (default 120) */
-            static double ckhz = -1;
-            double bc = st[G2_ST_B_CYC_FRAME], f;
-            if (ckhz < 0) ckhz = g2e_get_int("GPU2_CLK_MHZ", 120) * 1e3;
-            f = bc / ckhz;
+            /* the board's times are its own cycle counts, in thousands: it does not report its clock */
+            double bc = st[G2_ST_B_CYC_FRAME];
 #define BPCT(w) (bc > 0 ? 100.0 * st[w] / bc : 0.0)
-            g2e_log("stats: %.1f fps | per frame: %.0f draws, %.0f new draw states, %.1f passes, %.1f renamed textures, %.1f image entries reloaded, %.0f KB vertices, %.0f KB to keep, %.0f kept binds, %.0f datagrams | %u buffers kept, %llu changed with no Lock | EVENTs lost %llu, resent %llu, A gap %u | B last frame %.2f ms: flush %.0f%% band %.0f%% draw %.0f%% FS %.0f%% "
-                    "setup %.0f%% starved %.0f%% ROP %.0f%%, %u quads, %u tris | A per frame: geometry %.2f ms, walk %.2f ms, %.0f visits", n / dt, (double)(r->st.draws - s0.draws) / n, (double)(r->st.draw_states - s0.draw_states) / n,
+            g2e_log("stats: %.1f fps | per frame: %.0f draws, %.0f new draw states, %.1f passes, %.1f renamed textures, %.1f image entries reloaded, %.0f KB vertices, %.0f KB to keep, %.0f kept binds, %.0f datagrams | %u buffers kept, %llu changed with no Lock | EVENTs lost %llu, resent %llu, A gap %u | B last frame %.0f kcycles: flush %.0f%% band %.0f%% draw %.0f%% FS %.0f%% "
+                    "setup %.0f%% starved %.0f%% ROP %.0f%%, %u quads, %u tris | A per frame: geometry %.0f kcycles, walk %.0f kcycles, %.0f visits", n / dt, (double)(r->st.draws - s0.draws) / n, (double)(r->st.draw_states - s0.draw_states) / n,
                     (double)(r->st.passes - s0.passes) / n, (double)(r->st.renames - s0.renames) / n, (double)(c.img_evictions - c0.img_evictions) / n, (double)(r->st.stream_bytes - s0.stream_bytes) / n / 1024.0, (double)(r->st.keep_bytes - s0.keep_bytes) / n / 1024.0,
                     (double)(r->st.kept_binds - s0.kept_binds) / n, (double)(c.dgrams - c0.dgrams) / n, r->st.kept_now, (unsigned long long)r->st.kept_unseen, (unsigned long long)(c.n_lost_events - c0.n_lost_events), (unsigned long long)(c.n_resent - c0.n_resent),
-                    st[G2_ST_GAP] - st0[G2_ST_GAP], f, BPCT(G2_ST_B_CYC_FLUSH), BPCT(G2_ST_B_CYC_BAND), BPCT(G2_ST_B_CYC_DRAW), BPCT(G2_ST_B_CYC_FS),
+                    st[G2_ST_GAP] - st0[G2_ST_GAP], bc / 1e3, BPCT(G2_ST_B_CYC_FLUSH), BPCT(G2_ST_B_CYC_BAND), BPCT(G2_ST_B_CYC_DRAW), BPCT(G2_ST_B_CYC_FS),
                     BPCT(G2_ST_B_CYC_BANDLOAD), BPCT(G2_ST_B_CYC_STARVED), BPCT(G2_ST_B_CYC_ROPSTALL), st[G2_ST_RENDER_QUADS], st[G2_ST_GEOM_BUSY_TRIS] & 0xFFFFF,
-                    (double)(st[G2_ST_A_CYC_GEOM] - st0[G2_ST_A_CYC_GEOM]) / ckhz / n, (double)(st[G2_ST_A_CYC_RENDER] - st0[G2_ST_A_CYC_RENDER]) / ckhz / n,
+                    (double)(st[G2_ST_A_CYC_GEOM] - st0[G2_ST_A_CYC_GEOM]) / 1e3 / n, (double)(st[G2_ST_A_CYC_RENDER] - st0[G2_ST_A_CYC_RENDER]) / 1e3 / n,
                     (double)(st[G2_ST_A_VISITS] - st0[G2_ST_A_VISITS]) / n);
 #undef BPCT
             /* STATUS layout 10: the geometry side's profile, each stage's share of the geometry-busy cycles (the
-               stages overlap; the shares do not add up), the loads / draws / primitives, the dispatcher's idle and wait */
+               stages overlap; the shares do not add up), the loads / draws / vertices handed to the setup, the dispatcher's idle and wait */
             if (st[G2_ST_LAYOUT] >= 10 && st[G2_ST_A_CYC_GEOM] != st0[G2_ST_A_CYC_GEOM]) {
                 double g = (double)(st[G2_ST_A_CYC_GEOM] - st0[G2_ST_A_CYC_GEOM]);
                 uint32_t ld = st[G2_ST_A_PROF_LOADS_DRAWS] - st0[G2_ST_A_PROF_LOADS_DRAWS];
 #define APCT(w) (100.0 * (double)(st[w] - st0[w]) / g)
                 g2e_log("  A geometry %.0f kcycles/frame: load %.0f%% copy %.0f%% feed %.0f%% fetch-wait %.0f%% core %.0f%% asm %.0f%% vo-stall %.0f%% setup %.0f%% push-stall %.0f%% bin %.0f%% clear %.0f%% | "
-                        "per frame: loads %.1f draws %.1f prims %.0f | dispatcher idle %.2f ms, geometry wait %.2f ms",
+                        "per frame: loads %.1f draws %.1f prims %.0f | dispatcher idle %.0f kcycles, geometry wait %.0f kcycles",
                         g / 1e3 / n, APCT(G2_ST_A_PROF_LOAD), APCT(G2_ST_A_PROF_COPY), APCT(G2_ST_A_PROF_FEED), APCT(G2_ST_A_PROF_FETCH_WAIT), APCT(G2_ST_A_PROF_CORE),
                         APCT(G2_ST_A_PROF_ASM), APCT(G2_ST_A_PROF_VO_STALL), APCT(G2_ST_A_PROF_SETUP), APCT(G2_ST_A_PROF_PUSH_STALL), APCT(G2_ST_A_PROF_BIN), APCT(G2_ST_A_PROF_CLEAR),
                         (double)((ld >> 16) & 0xFFFF) / n, (double)(ld & 0xFFFF) / n, (double)(st[G2_ST_A_PROF_PRIMS] - st0[G2_ST_A_PROF_PRIMS]) / n,
-                        (double)(st[G2_ST_A_DISP_IDLE] - st0[G2_ST_A_DISP_IDLE]) / ckhz / n, (double)(st[G2_ST_A_DISP_GWAIT] - st0[G2_ST_A_DISP_GWAIT]) / ckhz / n);
+                        (double)(st[G2_ST_A_DISP_IDLE] - st0[G2_ST_A_DISP_IDLE]) / 1e3 / n, (double)(st[G2_ST_A_DISP_GWAIT] - st0[G2_ST_A_DISP_GWAIT]) / 1e3 / n);
 #undef APCT
             }
             /* STATUS layout 12: board A's coarse depth and TRI items per frame (the quads A walked = culled + sent) */
@@ -976,6 +997,32 @@ void g2r_stats_tick(g2r *r)
                         g2e_get_int("GPU2_COARSE_Z", 1) ? "" : " (GPU2_COARSE_Z=0)", lazy_tri() ? "" : " (GPU2_LAZY_TRI=0)",
                         st[G2_ST_LAYOUT] >= 13 ? AD(G2_ST_A_BANDS_SKIPPED) : 0.0);
 #undef AD
+            }
+            /* one chip: the render engine's draw changes in its last frame, of the "draw" share above */
+            if (G2_A_FLAG_ONE_MEM(st[G2_ST_FLAGS]) && st[G2_ST_R_DRAW_LOADS])
+                g2e_log("  draw changes of the last frame: %u states loaded, %.0f cycles each | waiting for the bank %.1f%% of the frame",
+                        st[G2_ST_R_DRAW_LOADS], ((double)st[G2_ST_B_CYC_DRAW] - st[G2_ST_R_BANK_WAIT]) / st[G2_ST_R_DRAW_LOADS],
+                        bc > 0 ? 100.0 * st[G2_ST_R_BANK_WAIT] / bc : 0.0);
+            /* STATUS layout 14: where A's setup time goes, each as a share of the geometry-busy cycles, and the DDR controller's side
+               in cycles per frame: its counters run whether the geometry side works or not */
+            if (st[G2_ST_LAYOUT] >= 14 && st[G2_ST_A_CYC_GEOM] != st0[G2_ST_A_CYC_GEOM]) {
+                double g = (double)(st[G2_ST_A_CYC_GEOM] - st0[G2_ST_A_CYC_GEOM]);
+#define SPCT(w) (100.0 * (double)(st[w] - st0[w]) / g)
+#define SD(w) ((double)(st[w] - st0[w]) / n)
+                g2e_log("  A setup: front waits for a vertex %.1f%% (within a primitive %.1f%%), behind the stream %.1f%%, positions late %.1f%%, clipping %.1f%%, "
+                        "vertex setup %.1f%%, waits for the back %.1f%% | back busy %.1f%%: waits for dz %.1f%%, the chain %.1f%%, record/push %.1f%% (push alone %.1f%%), "
+                        "record writes refused %.1f%%, bin writes refused %.1f%% | idle-busy %.1f%%, positions wait %.1f%% (draw starts %.1f%%) | "
+                        "no vertex: feed %.1f%%, core computes %.1f%%, warp copy %.1f%%, no draw %.1f%% | "
+                        "per frame: DDR refused commands %.0f kcycles, data %.0f kcycles, %.0f read/write switches, %.0f through the clipper's full check, %.0f rejected",
+                        SPCT(G2_ST_A_SU_STARVE), SPCT(G2_ST_A_SU_STARVE_MID), SPCT(G2_ST_A_SU_STRM), SPCT(G2_ST_A_SU_LAW), SPCT(G2_ST_A_SU_CLIP),
+                        SPCT(G2_ST_A_SU_SET), SPCT(G2_ST_A_SU_BACK), SPCT(G2_ST_A_SU_BBUSY), SPCT(G2_ST_A_SU_B_DZ), SPCT(G2_ST_A_SU_B_CHAIN), SPCT(G2_ST_A_SU_B_WR),
+                        SPCT(G2_ST_A_SU_B_PUSH), SPCT(G2_ST_A_SU_WWAIT), SPCT(G2_ST_A_BIN_WWAIT),
+                        SPCT(G2_ST_A_GEOM_OTHER), SPCT(G2_ST_A_PA_WAIT), SPCT(G2_ST_A_PA_FIRST_WAIT),
+                        SPCT(G2_ST_A_SU_NOV_FEED), SPCT(G2_ST_A_SU_NOV_CORE), SPCT(G2_ST_A_SU_NOV_COPY), SPCT(G2_ST_A_SU_NOV_NODRAW),
+                        SD(G2_ST_A_MIG_CMD_WAIT) / 1e3, SD(G2_ST_A_MIG_WDF_WAIT) / 1e3,
+                        SD(G2_ST_A_MIG_RW_SW), SD(G2_ST_A_CLIP_IN), SD(G2_ST_A_SU_REJ));
+#undef SPCT
+#undef SD
             }
             memcpy(st0, st, sizeof st);
         }

@@ -79,7 +79,7 @@ module tb_b_rop;
     // ---- model ----
     int err = 0, nfr = 0, nwr = 0, nflush = 0, nconst = 0;
     // every band flush: how many used the constant pattern (an untouched, fast-cleared band)
-    always @(posedge clk) if (band_flush_done) begin nflush++; if (dut.fl_const) nconst++; end
+    always @(posedge clk) if (band_flush_done) begin nflush++; if (dut.u_flush.fl_const) nconst++; end
     reg [31:0] fb [0:HGT-1][0:WID-1];                     // the target as the model sees it (cell colour words)
     reg [31:0] dsi [0:HGT-1][0:WID-1];                    // the depth-stencil image {stencil, depth}
     reg [31:0] bc [0:NL-1][0:WID-1]; reg [23:0] bz [0:NL-1][0:WID-1]; reg [7:0] bs [0:NL-1][0:WID-1];
@@ -188,8 +188,8 @@ module tb_b_rop;
     endtask
 `ifdef DBG
     int nwd = 0;
-    always @(posedge clk) if (dut.v6 && nwd < 12) begin
-        $display("rtl  write %0d addr %0d colour %h (blend in: src %h)", nwd, dut.s6_addr, dut.blend_final_s[0], dut.s0_c16[0]);
+    always @(posedge clk) if (dut.u_rmw.v6 && nwd < 12) begin
+        $display("rtl  write %0d addr %0d colour %h (blend in: src %h)", nwd, dut.u_rmw.s6_addr, dut.u_rmw.blend_final_s[0], dut.u_rmw.s0_c16[0]);
         nwd++;
     end
 `endif

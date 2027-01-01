@@ -20,7 +20,8 @@ module int_unit #(
     parameter int NL = 16,
     parameter int W  = 24,
     parameter [W-1:0] ONE = '0,                       // the lane format's 1.0 (compare results)
-    parameter int DSEQ = 1                            // division rounds per job (jobs of DSEQ x NL lanes)
+    parameter int DSEQ = 1,                           // division rounds per job (jobs of DSEQ x NL lanes)
+    parameter bit HAS_DIV = 1'b1                      // 0: no divider (div_ready stays low, v_div never comes)
 )(
     input  wire              clk, rst,
     input  wire [NL*W-1:0]   a, b,
@@ -141,20 +142,23 @@ module int_unit #(
     // compute rs - |dv| as rs - dv or rs + dv by the divisor's sign. A final conditional negation (an incrementer)
     // gives the result's sign. busy W + 2 cycles (signed) / W + 1 (unsigned). ----
     localparam [1:0] P_NEG = 2'd1, P_IT = 2'd2, P_OUT = 2'd3;
+    generate if (HAS_DIV) begin : DV
     reg [1:0] ph; reg [CW-1:0] cnt; reg [1:0] mode;
     reg vd_i; reg [NL*W-1:0] yd_i;                             // one round's result (= the job's when DSEQ is 1)
     // DSEQ > 1: the job's operands in LUTRAM (entry = the feed cycle), one round per entry, the results back in order
     localparam int SW = (DSEQ > 1) ? $clog2(DSEQ) : 1;
     (* ram_style = "distributed" *) reg [NL*W-1:0] dba [0:DSEQ-1], dbb [0:DSEQ-1], dyo [0:DSEQ-1];
     reg cap, run, outp, rgo, vo; reg [SW-1:0] di, dr, dq; reg [NL*W-1:0] yo;
-    wire cap_start = (DSEQ > 1) & div_valid & ~cap & ~run & ~outp;
+    reg jbusy;                                                 // = cap | run | outp, one register for the reader of div_ready
+    wire cap_start = (DSEQ > 1) & div_valid & ~jbusy;
     wire [SW-1:0] wi = cap ? di : '0;
     always @(posedge clk) begin
         if (div_valid & (cap_start | cap)) begin dba[wi] <= a; dbb[wi] <= b; end
         if (vd_i) dyo[dr] <= yd_i;
         yo <= dyo[dq];
-        if (rst) begin cap <= 1'b0; run <= 1'b0; outp <= 1'b0; rgo <= 1'b0; vo <= 1'b0; di <= '0; dr <= '0; dq <= '0; end
+        if (rst) begin cap <= 1'b0; run <= 1'b0; outp <= 1'b0; rgo <= 1'b0; vo <= 1'b0; di <= '0; dr <= '0; dq <= '0; jbusy <= 1'b0; end
         else begin
+            jbusy <= cap_start | (jbusy & ~(outp & (dq == SW'(DSEQ-1))));   // from the first operand to the last result
             rgo <= cap_start | (run & vd_i & (dr != SW'(DSEQ-1)));
             if (cap_start) begin cap <= (DSEQ > 1); di <= SW'(1); run <= 1'b1; dr <= '0; end
             else if (cap) begin di <= di + 1'b1; if (di == SW'(DSEQ-1)) cap <= 1'b0; end
@@ -168,7 +172,11 @@ module int_unit #(
     end
     wire [NL*W-1:0] da = (DSEQ > 1) ? dba[dr] : a, db = (DSEQ > 1) ? dbb[dr] : b;   // the round's operands
     wire dstart = (DSEQ > 1) ? rgo : div_valid;                // a round starts
-    assign div_ready = (DSEQ > 1) ? ~(cap | run | outp) : (ph == 2'd0);
+    assign div_ready = (DSEQ > 1) ? ~jbusy : (ph == 2'd0);
+    // synthesis translate_off
+    always @(posedge clk) if (!rst && DSEQ > 1 && jbusy !== (cap | run | outp))
+        $fatal(1, "int_unit: jbusy %b with cap %b run %b outp %b", jbusy, cap, run, outp);
+    // synthesis translate_on
     assign v_div = (DSEQ > 1) ? vo : vd_i;
     assign y_div = (DSEQ > 1) ? yo : yd_i;
     wire start = dstart & (ph == 2'd0);
@@ -184,7 +192,7 @@ module int_unit #(
         P_IT:    ph_n = (cnt == W - 1) ? P_OUT : P_IT;
         default: ph_n = 2'd0;
     endcase
-    generate for (l = 0; l < NL; l = l + 1) begin : DIV
+    for (l = 0; l < NL; l = l + 1) begin : DIV
         wire [W-1:0] sa = da[l*W +: W], sb = db[l*W +: W];
         reg  [W-1:0] dq, dv, rem; reg nq, nr, dz, an, bn;
         (* dont_touch = "true" *) reg [1:0] phl;              // the lane's copy of ph
@@ -206,7 +214,7 @@ module int_unit #(
                 yd_i[l*W +: W] <= (mode == 2'd0 && dz) ? {W{1'b1}}                        // IDIV x / 0 = -1
                                 : ((mode[0] ? rem : dq) ^ {W{neg}}) + W'(neg);
         end
-    end endgenerate
+    end
     always @(posedge clk) begin
         vd_i <= 1'b0;
         if (rst) begin ph <= 2'd0; cnt <= '0; end
@@ -220,5 +228,9 @@ module int_unit #(
             endcase
         end
     end
+    end else begin : NDV
+        assign div_ready = 1'b0; assign v_div = 1'b0; assign y_div = '0;
+        wire _unused = &{1'b0, div_valid, div_mode};
+    end endgenerate
 endmodule
 `default_nettype wire

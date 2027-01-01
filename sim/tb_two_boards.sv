@@ -674,10 +674,10 @@ module tb_two_boards;
 
     // +DBG: trace board B's command processor and READ / FILL / COPY engine
     initial if ($test$plusargs("DBG") || $test$plusargs("QUICK2D")) forever begin
-        @(dut.u_cp.st or dut.u_xf.run or dut.u_xf.qs);
+        @(dut.u_cp.u_seq.st or dut.u_xf.u_cmd.run or dut.u_xf.u_seq.qs);
         $display("%t DBG cp %0d (mtype %02h) xf run %b qs %0d rd_act %b wr_act %b half_full %b rj_v %b wj_v %b of_cnt %0d r_req %b r_off %0d r_len %0d",
-                 $time, dut.u_cp.st, dut.u_cp.mtype, dut.u_xf.run, dut.u_xf.qs, dut.u_xf.rd_act, dut.u_xf.wr_act,
-                 dut.u_xf.half_full, dut.u_xf.rj_v, dut.u_xf.wj_v, dut.u_xf.of_cnt, dut.u_cp.r_req, dut.u_cp.r_off, dut.u_cp.r_len);
+                 $time, dut.u_cp.u_seq.st, dut.u_cp.u_in.mtype, dut.u_xf.u_cmd.run, dut.u_xf.u_seq.qs, dut.u_xf.u_rd.rd_act, dut.u_xf.u_wj.wr_act,
+                 dut.u_xf.u_rd.half_full, dut.u_xf.u_seq.rj_v, dut.u_xf.u_seq.wj_v, dut.u_xf.u_asm.of_cnt, dut.u_cp.r_req, dut.u_cp.u_rd.r_off, dut.u_cp.u_rd.r_len);
     end
     initial begin
         bit [31:0] s, s2, a1, a2; int t; realtime t0; bit quick;
@@ -1083,8 +1083,8 @@ module tb_two_boards;
             end
             repeat (20_000) @(posedge clkB);
             if (!dut.h_active) fail("stress (a): the harness stall ended too early");
-            if (dut.u_lport.cb_cnt < 14'd3600)
-                fail($sformatf("stress (a): B's command buffer holds %0d words, expected it nearly full", dut.u_lport.cb_cnt));
+            if (dut.u_lport.u_cbuf.cb_cnt < 14'd3600)
+                fail($sformatf("stress (a): B's command buffer holds %0d words, expected it nearly full", dut.u_lport.u_cbuf.cb_cnt));
             if (da.u_lport.c_credit_wait == cw0) fail("stress (a): board A never waited for credit");
             cursor_fast(33, 22);
             t = 0; while (dut.u_lport.c_cur_pkts == cp0 && t < 2000) begin @(posedge clkB); t++; end

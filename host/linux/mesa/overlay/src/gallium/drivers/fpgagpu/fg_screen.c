@@ -446,8 +446,8 @@ fg_screen_create(int fd, const struct pipe_screen_config *config, struct rendero
    screen->debug = debug_get_bool_option("FPGAGPU_DEBUG", false);
    screen->debug_shaders = debug_get_num_option("FPGAGPU_SHADERS", 0);
    if (screen->debug)
-      fprintf(stderr, "fpgagpu: board A build %u, STATUS layout %u, A flags 0x%08x, B flags 0x%08x, link flags 0x%x%s%s\n",
-              screen->a_build, screen->status_layout, screen->a_flags, screen->b_flags, screen->link_flags,
+      fprintf(stderr, "fpgagpu: %s build %u, STATUS layout %u, A flags 0x%08x, B flags 0x%08x, link flags 0x%x%s%s\n",
+              (screen->a_flags >> 29 & 1u) ? "one-chip" : "board A", screen->a_build, screen->status_layout, screen->a_flags, screen->b_flags, screen->link_flags,
               screen->band_skip ? ", band skipping" : "", screen->copy_ext ? ", copy extensions" : "");
 
    screen->base.destroy = fg_screen_destroy;

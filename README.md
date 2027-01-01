@@ -1,25 +1,36 @@
-# fpga-gpu — a two-board FPGA GPU
+# fpga-gpu — an FPGA GPU on one chip or two boards
 
-An OpenGL ES 2.0 / OpenGL 2.0 / Direct3D 9 (shader model 2.0) class GPU built from two Artix-7 boards. A Windows PC
-sends commands over gigabit Ethernet to **board A**, which runs the vertex shaders, clips, sets up and bins the
-primitives. Board A streams them over a ribbon-cable link to **board B**, which runs the fragment shaders, textures,
-blends and shows the picture on HDMI. Drop-in Windows libraries (`ddraw.dll`, `opengl32.dll`, `libGLESv2` / `libEGL`,
-`d3d9.dll`, `d3d8.dll`) let unmodified games render on it. On Linux, a DRM / KMS kernel driver and a Mesa Gallium
-driver give OpenGL ES 2.0, OpenGL 2.0, EGL, GLX and GBM ([LINUX.md](LINUX.md)).
+An OpenGL ES 2.0 / OpenGL 2.0 / Direct3D 9 (shader model 2.0) class GPU on FPGA boards. A Windows PC sends commands
+over gigabit Ethernet. The **geometry side** runs the vertex shaders, clips, sets up and bins the primitives; the
+**pixel side** runs the fragment shaders, textures, blends and shows the picture on HDMI. Drop-in Windows libraries
+(`ddraw.dll`, `opengl32.dll`, `libGLESv2` / `libEGL`, `d3d9.dll`, `d3d8.dll`) let unmodified games render on it. On
+Linux, a DRM / KMS kernel driver and a Mesa Gallium driver give OpenGL ES 2.0, OpenGL 2.0, EGL, GLX and GBM
+([LINUX.md](LINUX.md)).
 
-**Two-board design:** this branch (`master`), the two boards described above, each with its own XC7A200T and DDR3,
-joined by ribbon cables:
-- 16 shader lanes in both cores, at 120 MHz with DDR3 at 960 MT/s;
-- SIN / COS and integer-divide units in both cores, and the SQRT / RCPM / RSQM micro-ops on board B;
+This branch (`kintex7`) holds two designs, made from the same RTL blocks:
+
+**One-chip design:** both sides in one XC7K325T with one DDR3 memory,
+[described below](#the-one-chip-kintex-7-design):
+- 8 vertex lanes and 16 fragment lanes, at 190 MHz with DDR3 at 1524 MT/s (`k7_b11_190`);
+- no board link: the two sides are joined by queues inside the chip;
+- OpenArena's timedemo runs at 51.6 fps at 640×480 and 39.2 at 800×600.
+
+**Two-board design:** the geometry side on **board A**, the pixel side on **board B**, each with its own XC7A200T and
+DDR3, joined by ribbon cables:
+- 16 lanes in both shader cores, at 120 MHz with DDR3 at 960 MT/s;
+- OpenArena's timedemo runs at 31.2 fps at 640×480 and 24.0 at 800×600 (A 166 / B 170).
+
+Both have:
+- SIN / COS and integer-divide units in both cores, and the SQRT / RCPM / RSQM micro-ops in the fragment core;
 - render targets up to 1280 pixels wide, video modes up to 1280×800;
-- board A culls quads that coarse depth proves hidden before they reach board B.
+- coarse depth in the geometry side: quads it proves hidden never reach the pixel side.
 
-OpenArena's timedemo runs at 31.2 fps at 640×480 and 24.0 at 800×600 (boards A 166 / B 170). With board A's coarse depth
-and lazy TRI items off it ran at 29.2 and 21.6, measured on A 153 / B 142 ([PERF_TESTS.md](PERF_TESTS.md)). How to build
-and run it: the rest of this file.
+The two timedemo results were taken under different conditions on the PC, so they do not give the ratio of the designs.
+How the one-chip design is measured, and all its results: [PERF_TESTS.md](PERF_TESTS.md). How to build and run each
+design: the rest of this file.
 
 **dEQP-GLES2** (Khronos VK-GL-CTS 3.2.14.1: the info, capability, functional and accuracy groups, 17 775 cases, on
-boards A 165 / A 166 with B 162):
+boards A 165 / A 166 with B 162; not run on the one-chip design):
 
 | driver | pass | fail | not supported | crash |
 |---|---|---|---|---|
@@ -44,24 +55,25 @@ DDR3, with no ribbon cables. It keeps the same host protocol and the OpenGL ES 2
 - no SIN / COS or integer-divide units (the compilers lower them);
 - targets and video modes up to 800×600.
 
-OpenArena's timedemo runs at 7.2 fps at 640×480 there, against 29 fps on the two boards. How to build and run it:
+OpenArena's timedemo runs at 7.2 fps at 640×480 there, against 31.2 on the two boards. How to build and run it:
 [that branch's README](../../blob/single-board/README.md#the-one-board-build). Build its libraries from that branch too:
 only they know the one-board memory map.
 
 | document | contents |
 |---|---|
 | this file | what you need, and how to build, load, simulate and run it |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | how the two boards, the link and the host protocol work |
-| [FEATURES.md](FEATURES.md) | what the hardware and each library support, and what they refuse |
-| [PERF_TESTS.md](PERF_TESTS.md) | the performance tests, how to run them, the latest results |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | how the one-chip design and the host protocol work (the two boards: [`master`](../../blob/master/ARCHITECTURE.md)) |
+| [FEATURES.md](FEATURES.md) | what the one-chip hardware and each Windows library support, and what they refuse |
+| [PERF_TESTS.md](PERF_TESTS.md) | the one-chip design's performance tests, how to run them, the latest results |
 | [LINUX.md](LINUX.md) | the Linux DRM / KMS kernel driver and the Mesa Gallium driver (`host/linux`), design and status |
 
 ## Repository layout
 
 | path | contents |
 |---|---|
-| `src/rtl/`, `src/constrs/` | the RTL of both boards and their constraints. `tools/build_board.tcl` lists exactly which files each board reads. |
+| `src/rtl/`, `src/constrs/` | the RTL of both designs and their constraints. `tools/build_board.tcl` lists exactly which files each board reads, `tools/build_k7.tcl` those of the one-chip design. |
 | `ip/mig_7series_0/` | the DDR3 memory controller project (`mig_a.prj`), generated into `tools/gen/ip` by `tools/gen_mig.tcl` |
+| `ip/mig_k7/` | the one-chip design's, generated by `tools/gen_mig_k7.tcl` into a folder per clock |
 | `tools/` | build scripts, simulation runners, reference models and golden generators (Python), JTAG status tools, performance scripts |
 | `bringup/` | load a bitstream over JTAG, write the QSPI flash, boot from the flash |
 | `sim/` | simulation benches and models |
@@ -76,7 +88,8 @@ reports. `tools/gen/` is not in git.
 
 ## What you need
 
-**Hardware**
+**Hardware** of the two-board design (the one-chip design's board:
+[below](#the-one-chip-kintex-7-design))
 - Two Puzhi PA200T-Starlite boards. Each has an XC7A200T-FBG484-2, 1 GB DDR3, an RTL8211F gigabit PHY, HDMI, FT232H
   JTAG and a W25Q128 QSPI flash.
   - **Board A** is the Ethernet side; **board B** is the HDMI side.
@@ -89,11 +102,11 @@ reports. `tools/gen/` is not in git.
   on the PC's network.
 - An HDMI monitor that takes 640×480, 800×600, 1024×768, 1280×720 and 1280×800 at 60 Hz.
 - One USB JTAG cable per board.
-- Air cooling: without it the boards reached 100–105 °C, at or above the part's 100 °C limit.
+- Air cooling: without it the FPGAs pass the part's 100 °C limit.
 
 **Software (Windows 11)**
-- **AMD Vivado 2026.1** with Artix-7 devices.
-  - The licence must cover the xc7a200t (the free Basic tier does).
+- **AMD Vivado 2026.1** with Artix-7 devices, and Kintex-7 devices for the one-chip design.
+  - The licence must cover the xc7a200t (the free Basic tier does) or the xc7k325t.
   - The commands below call `vivado.bat` from Vivado's `bin` folder: give its full path when it is not on PATH. The
     simulation runners (`tools/sim_*.ps1`) expect Vivado in its default install folder; `$viv` at the top of each
     names it.
@@ -129,7 +142,7 @@ reports. `tools/gen/` is not in git.
      bound later replaces that address.
    - Cabled directly to the PC, board A is at 192.168.1.10. Give the PC's NIC a static address in 192.168.1.0/24, for
      example as administrator:
-     `New-NetIPAddress -InterfaceAlias "Ethernet" -IPAddress 192.168.1.112 -PrefixLength 24`.
+     `New-NetIPAddress -InterfaceAlias "Ethernet" -IPAddress 192.168.1.2 -PrefixLength 24`.
    - On a network with a DHCP server, set `GPU2_IP` to the leased address or a name for it; many routers put DHCP host
      names in their DNS (`fpga-gpu`, `fpga-gpu.lan`, …).
      - The router's lease list shows the address.
@@ -140,7 +153,8 @@ reports. `tools/gen/` is not in git.
 
 ## Building the bitstreams
 
-From the repository root, in PowerShell. Both boards run at 120 MHz with DDR3 at 960 MT/s (`OC_MHZ=120`). Without
+This section and the next are the two-board design's; the one-chip design has
+[its own](#the-one-chip-kintex-7-design). From the repository root, in PowerShell. Both boards run at 120 MHz with DDR3 at 960 MT/s (`OC_MHZ=120`). Without
 `OC_MHZ` the build uses the stock 100 MHz / 800 MT/s MIG.
 
 ```
@@ -166,6 +180,16 @@ vivado.bat -mode batch -nojournal -source tools/build_board.tcl `
 - **Disk:** keep several GB free. Simulation work directories (`tools/gen/simg_*`, `sim_*`, about 0.3 GB each) add up.
 - **Optional environment settings:** `SYNTH_ONLY`, `PLACE_DIRECTIVE` (default `AltSpreadLogic_high`),
   `ROUTE_DIRECTIVE`, `PHYS_OPT`, `OPT_DIRECTIVE`, `PHYS_OPT_FANOUT`, `B_PBLOCK=0` (board B's floorplan block off).
+- **The shader cores' parts** (environment settings too; unset = 16 lanes and a unit of every kind per four lanes):
+  - `VS_NL` (board A's vertex core) and `FS_NL` (board B's fragment core): lanes per warp, 4, 8, 16 or 32 — that many
+    four-lane modules × 4.
+  - `VS_NSFU`, `VS_NSC`, `VS_NCVT`, `VS_NINT` and `FS_NSFU`, `FS_NSC`, `FS_NCVT`, `FS_NINT`: the SFU, SIN / COS,
+    convert and integer units of the core: 1, 2, 4 or 8, a divisor of the lane modules. Fewer units make that kind's
+    operations slower. 0 leaves SIN / COS or the integer units out.
+  - `VS_INT_DIV=0`, `FS_INT_DIV=0`: no integer divider.
+  - A core without SIN / COS or without the divider says so in its STATUS flags (bits 31 and 30), and the libraries'
+    compilers then lower those operations. There is no lowering for the integer multiply, so `…_NINT=0` is for
+    shaders known not to use it.
 - **Bring-up designs:** `tools/build_link.tcl` builds a board-link test design and `tools/build_mig_test.tcl` a DDR3
   calibration test.
 
@@ -195,7 +219,7 @@ vivado.bat -mode batch -nojournal -source tools/build_board.tcl `
 - **Board-level and system benches:**
   `powershell -File tools/sim_a.ps1 -Test <name> [-Fast] [-Tag _x] [-Plusargs A,B]`.
   - Names: `mem`, `eth`, `dhcp`, `board_a`, `board_b`, `b3d`, `two`, `two3d`, `img_write`, `img_xfer`, `scan`,
-    `video_mmcm`, `disp_post`, `credit`.
+    `video_mmcm`, `disp_post`, `credit`, and `gpu`, the one-chip design's. The script's header lists them all.
   - Example: `-Test two3d -Plusargs SEED_11 -Fast`, the whole chain from the host to the HDMI pixels, about 25 min.
 - **Block benches:** `powershell -File tools/sim_gpu.ps1 -Test tb_<name> [-Extra …] [-Plusargs …]`.
   - Seed lists: `tools/run_a_seeds.ps1 -Test tb_a_cmd -Seeds 1,2,3` (also `tb_a_vertex`, `tb_a_geom`, `tb_a_render`).
@@ -208,6 +232,132 @@ vivado.bat -mode batch -nojournal -source tools/build_board.tcl `
 - **Goldens,** from WSL: `bash tools/gen_a_goldens.sh` (board A seeds 1–60), `python3 tools/b_ref.py aframe <seed>`
   (two3d) and `python3 tools/b_ref.py frame <seed> <ntri>` (`tb_b_render`, `tb_board_b3d`).
 - Every bench prints `TB_PASS` or `TB_FAIL`. The runners also check the compile and elaboration steps.
+
+## The one-chip Kintex-7 design
+
+The board is an XC7K325T-FFG676-2 ("Kintex-7 Base C-FMC") with 1 GB of DDR3 on 32 data lines, a 50 MHz oscillator,
+RTL8211E gigabit PHYs and HDMI sockets. It is one design, not the two boards' cores side by side:
+
+- `src/rtl/top/gpu_core.sv` joins the Ethernet side, the geometry side, the pixel side and the video output.
+  - The board link is not in it: no packets, credits or SYNC. The render stream, the pixel-side commands, the events
+    and the read data go through plain queues (`gc_rsq`, `gc_cmdq`, `gc_evq`, `gc_rdata`).
+  - A frame that cannot finish is given up on both sides at once, between two commands (`gc_wipe`).
+- One DDR3 memory with one controller serves both sides through one arbiter (`mem_arb`, 10 read and 6 write ports;
+  the scanout reads first).
+- The memory is one address space. STATUS flags bit 29 says so, and STATUS words 71 and 72 give the heap's first
+  address and the address after its last:
+
+  | range | contents |
+  |---|---|
+  | 0 – 64 MB | the command ring |
+  | 64 – 320 MB | primitive records: two banks of 2^18 records of 512 bytes |
+  | 320 – 384 MB | bin lists: two banks of 32 MB |
+  | 384 – 1008 MB | the host's heap: vertex and index buffers, images, programs, pixel-side buffers |
+  | 1008 – 1024 MB | draw buckets: 8192 of 2048 bytes |
+
+  - Below the heap the map is board A's, unchanged. Board B's only region of its own, the draw buckets, is at the top.
+  - There is one heap of 624 MB for both sides, and the host divides it. The two boards have 640 MB (board A) and
+    768 MB (board B).
+  - A buffer or an image outside the heap is refused (`ERR_HEAP`). `gpu_core` stops elaboration when its regions
+    overlap or leave the memory.
+- Ethernet is socket ETH1: an RTL8211E-VL at PHY address 1, on 1.8 V pins. The board's straps set both RGMII clock
+  delays, so no delay register is written (`mdio_mgr` with `PHY_E = 1`).
+  - The board has its own network identity, so it can share a network with board A: Ethernet address
+    00:0a:35:01:02:07, DHCP host name `fpga-gpu-k7`, address 192.168.1.11 when DHCP gives no lease (`k7_top`'s
+    parameters).
+- Video goes out on socket HDMI2, with the two-board design's mode list. Socket HDMI1 is not used: its 5 V switch is
+  held off.
+- LEDs: LED1 DDR3 calibrated, LED2 Ethernet link up, LED3 video running, LED4 a host is known, LED5 the clock MMCM is
+  locked. KEY1 is the reset.
+- The status is the STATUS datagram alone (`host/fb/fb_status.py`); the design has no JTAG status register. The
+  STATUS words keep the two-board layout: those of the board link read 0, and `fb_status.py` prints the queues
+  between the two sides in their place.
+- The design clock is a build setting, `CLK_MHZ`: 120, 133, 150, 167, 175, 190 or 200 (default 150; 190 is
+  190.48 MHz). The DDR3 runs at eight times it, 960 to 1600 MT/s. The 50 MHz oscillator feeds one MMCM that makes the
+  controller's input clock (twice `CLK_MHZ`) and 200 MHz for the delay elements and the video clock generator
+  (`src/rtl/k7_clk_mig.sv`).
+
+**Status:** it runs on the board, with the `host/fb` tools and the Windows libraries.
+
+- The Windows libraries (`host/win`) read STATUS flags bit 29 and take both kinds of allocation, the vertex side's
+  buffers and the pixel side's images, from the one heap that STATUS words 71 and 72 describe. On two boards they keep
+  their two heaps. The board A build numbers the libraries ask for do not apply to this design: it counts its own.
+- A program reaches the board through the environment: `GPU2_IP=192.168.1.11` (or the leased address). The game
+  launchers in `host/win` set this board's address without a lease when the environment gives none. The libraries'
+  statistics give the board's times in thousands of its clock cycles.
+- The Linux driver (`host/linux`) reads the same flag and the same two words. Load it with `ip=192.168.1.11` (or the
+  leased address). It is tested against a model of the board, not yet on the board ([LINUX.md](LINUX.md#6-status)).
+- The `host/fb` tools take the board's address and clock from the environment: `GPU2_IP=192.168.1.11` and
+  `GPU2_CLK_MHZ=190`, the build's clock, which turns the cycle counters into milliseconds. Their fixed resource
+  addresses all lie inside the one heap.
+
+**Results** of `k7_b11_190`: the read-back checks of `fb_cube.py --check` and `fb_texperf.py --all` and the libraries'
+test programs pass. At 800×600 it fills 188 Mpixels/s, reads up to 249 M bilinear texture samples/s, runs 2 828 M
+scalar operations/s in the fragment core and sets up 6.3 M culled triangles/s. The full tables:
+[PERF_TESTS.md](PERF_TESTS.md#latest-results).
+
+**Size and speed.** The two boards together (A 182 / B 190) use 206 185 LUT and 533 block-RAM tiles; the part has 203 800
+and 445. The builds give the vertex core 8 lanes instead of 16 (`VS_NL=8`).
+
+| build | clock | LUT | slices | block-RAM tiles | DSP | setup / hold slack |
+|---|---|---|---|---|---|---|
+| `k7_b10_175` | 175 MHz | 158 696 (77.9 %) | 48 479 (95.2 %) | 323 (72.6 %) | 544 (64.8 %) | +0.028 / +0.020 ns |
+| `k7_b11_190` | 190.48 MHz | 158 983 (78.0 %) | 48 955 (96.1 %) | 323 (72.6 %) | 544 (64.8 %) | −0.064 / +0.013 ns |
+
+`k7_b11_190` misses setup on 41 of its 419 077 endpoints; `k7_b10_175` meets timing.
+
+**Building it**, from the repository root, after the function tables of the one-time setup:
+
+```
+$env:CLK_MHZ = '190'; $env:VS_NL = '8'; $env:BITSTREAM = '1'
+vivado.bat -mode batch -nojournal -source tools/gen_mig_k7.tcl -log tools/gen/gen_mig_k7_190.log
+vivado.bat -mode batch -nojournal -source tools/build_k7.tcl -log tools/gen/build_k7_<yyyy-mm-dd_HHMM>.log
+```
+
+- `tools/gen_mig_k7.tcl` generates the DDR3 controller for that clock from `ip/mig_k7/mig_a.prj` into
+  `tools/gen/ip_k7_<CLK_MHZ>/`. Each clock needs its own.
+- `tools/build_k7.tcl` takes its build number from its own counter, `tools/gen/k7_build_id.txt`, and writes
+  `tools/gen/k7_b<id>_<CLK_MHZ>_*`: checkpoints, timing, utilisation, IO and clock reports. The log ends with
+  `TIMING WNS=… WHS=…` and `BUILD_DONE`.
+  - After synthesis the log prints `=== FIT after synthesis: …`: LUT cells, flip-flops, block-RAM tiles and DSP slices
+    against the part. A design over the part is not placed: the build stops there with `DOES_NOT_FIT` and keeps the
+    synthesis checkpoint.
+  - `ELAB_ONLY=1` stops after RTL elaboration (a few minutes, no build number), `SYNTH_ONLY=1` after synthesis;
+    `BITSTREAM=1` also writes the bitstream.
+  - The shader cores' parts are set as for the two boards (`VS_NL`, `FS_NL`, `VS_NSFU` …), plus `TMU_NB` (the texture
+    unit's back halves, 1 or 2) and `R_NLINES`, `R_MAXW`, `R_CELLS` (the render engine's band).
+  - The implementation directives default to `ExploreWithRemap`, `AltSpreadLogic_high`, `AggressiveExplore` after a
+    fan-out pass, and `Explore`.
+- Pins and clocks: `src/constrs/k7.xdc`; the video clocks: `src/constrs/k7_post.xdc`.
+- `vivado.bat -mode batch -nojournal -nolog -source tools/k7_load.tcl -tclargs <cable serial> <bit file>` loads a
+  bitstream over JTAG. The load is volatile: the configuration flash is not written. The script refuses a cable
+  whose device is not an XC7K325T.
+- To make the board boot a build at power-on, write its configuration flash (256 Mbit, SPI x4):
+  1. `vivado.bat -mode batch -nojournal -nolog -source tools/write_bit_spi.tcl -tclargs tools/gen/k7_b<id>_<MHz>_routed.dcp tools/gen/k7_b<id>_<MHz>_spi 32`
+     writes the bitstream for SPI boot and the flash image (`_spi.mcs`) from the routed checkpoint.
+  2. `vivado.bat -mode batch -nojournal -nolog -source tools/k7_flash.tcl -tclargs <cable serial> backup <file.bin>`
+     reads the flash's present contents into a file (optional).
+  3. `vivado.bat -mode batch -nojournal -nolog -source tools/k7_flash.tcl -tclargs <cable serial> program tools/gen/k7_b<id>_<MHz>_spi.mcs`
+     erases, programs and verifies the flash, then configures the FPGA from it as at power-on.
+  - Both modes load Vivado's SPI bridge into the FPGA first, so the running design is gone until the board boots again.
+
+**Simulating it:** `powershell -File tools/sim_a.ps1 -Test gpu -Fast -Plusargs SEED_11` runs `sim/tb_gpu_core.sv`:
+- an image written with WRITE_IMAGE and presented, then a whole frame on the HDMI lanes compared pixel for pixel; it
+  stays on screen while the scene renders and is compared again at the end (no scanout underrun allowed);
+- FILL_IMAGE, COPY_IMAGE (plain and mirrored) and READ_IMAGE on that image, checked in the read-back and on the HDMI
+  lanes; the hardware cursor's shape, SHOW, a move over the unsequenced fast path and HIDE, checked in the display's
+  cursor registers;
+- a scene's commands in over RGMII, both frames rendered, the target and the depth-stencil image read back and
+  compared with the two-board goldens;
+- the heap's bounds tried from both sides, the STATUS counters checked.
+- Variants (plusargs): `BATCH` (commands in batches), `SKIP` (band skipping), `ABORT` (a FLUSH the command processor
+  rejects), `TOTAIL` and `TOSYNC` (a frame whose tail waits past the render timeout: left alone once, then wiped),
+  `ONEFRAME`.
+- `-Defines TB_RSQ_AW8 -Tag _aw8` shrinks the render stream queue to 512 beats; with `TOABORT` the frame is given up
+  while it is still walked.
+- `-Defines TB_VS_NL8 -Tag _nl8` (or `TB_VS_NL4`) runs it with the vertex core at 8 (4) lanes; `TB_TMU_NB2` gives the
+  texture unit its two back halves, as the board top does (`-Defines TB_VS_NL8,TB_TMU_NB2`).
+- `-Test eth -Defines TB_PHY_E -Tag _e` runs the Ethernet bench against the RTL8211E's registers.
 
 ## Windows libraries
 
@@ -222,25 +372,27 @@ powershell -File host/win/build.ps1 [-Arch x64,x86] [-Target ddraw,gl,gles,d3d9,
   - It reads the game's imports to choose the library.
   - It copies the game to `%LOCALAPPDATA%\gpu2\<name>`, places the DLLs beside the copy and logs to
     `<copy>\fpga_gpu.log`.
-  - The picture appears on board B's monitor.
+  - The picture appears on the board's HDMI monitor.
   - `-Info` only reports which library the game would use.
 - **Per-game launchers:** `run_halflife.cmd` (also `run_halflife.sh` from WSL), `run_nfshp2.cmd`, `run_homm3.cmd`,
   `run_homm4.cmd`.
   - Run from `host\win`, they use the libraries built there.
   - A copy placed beside the game needs `GPU2_REPO` set to the repository's folder.
   - Half-Life and NFS HP2 take the game the launcher sits beside, else `HL_DIR` / `NFS_DIR`, else the default install
-    folder. The HoMM launchers use GOG's default folders.
+    folder. The HoMM launchers take `HOMM3_DIR` / `HOMM4_DIR`, else GOG's default folders.
 - **Settings:** environment variables, or a `gpu2.ini` of `key=value` lines beside the `.exe` (`host/win/core/g2_env.c`):
-  - `GPU2_IP` (board A's address or host name, default 192.168.1.10; the launchers ping it, and the `host/fb` tools
-    take it as their default `--ip`), `GPU2_PORT` (5000);
+  - `GPU2_IP` (the board's address or host name; the libraries' default is 192.168.1.10, the launchers set
+    192.168.1.11 when it is not given and ping it, and the `host/fb` tools take it as their default `--ip`),
+    `GPU2_PORT` (5000);
   - `GPU2_LOG`, `GPU2_STATS` (seconds between statistics lines);
-  - `GPU2_KEEP_MB`, `GPU2_FRAMES_AHEAD`, `GPU2_DUMP`, `GPU2_RECORD`, `GPU2_TRACE_DRAW`, `GPU2_CLK_MHZ` (120).
+  - `GPU2_KEEP_MB`, `GPU2_FRAMES_AHEAD`, `GPU2_DUMP`, `GPU2_RECORD`, `GPU2_TRACE_DRAW`.
 
 ## Python host tools
 
 Run them from `host/fb`; Python 3, standard library only (see `host/fb/README.md`).
 
-- `fb_status.py` prints the boards' status. A healthy pair shows `calib 1 link 1 1000M` and `link trained 1 … B alive 1`.
+- `fb_status.py` prints the status. A healthy board shows `calib 1 link 1 1000M`, a healthy pair also
+  `link trained 1 … B alive 1`.
 - `fb_a_test.py` is board A's acceptance test.
 - `fb_3d_test.py`, `fb_cube.py --check` and `fb_bench.py` run the 3D path (see [PERF_TESTS.md](PERF_TESTS.md)).
 - `fb_mode.py`, `fb_image.py`, `fb_video.py` and `fb_2d.py` exercise the display and the 2D path.

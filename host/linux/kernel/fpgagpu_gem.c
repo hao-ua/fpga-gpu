@@ -4,7 +4,13 @@
  * fpgagpu_gem: buffer objects in the boards' memory. A board BO is a range in a board heap plus a board handle; the
  * CPU cannot map it. BO_CREATE sends CREATE_BUFFER / CREATE_IMAGE; the last reference going away queues the object, and
  * a worker sends DESTROY and returns its range and handle (the free callback may run where sending would block).
+ *
+ * On one chip both sides' objects share one heap. A write into a geometry-side buffer waits for the draws before it, not
+ * for the pixel side, which may still be rendering an earlier frame; and a write into an image does not wait for the
+ * vertex fetch. So a range may still be read, by commands sent before its DESTROY, when the other side's next object
+ * would be written there. The worker returns a range only after a FENCE sent after everything that used it.
  */
+#include <linux/delay.h>
 #include <linux/slab.h>
 #include <linux/version.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
@@ -25,6 +31,9 @@
 #define SEND_TIMEOUT_MS	10000
 #define BUFFER_MAX	(256u << 20)
 #define BAND_ROWS	8		/* the most rows of a band board B renders (b_rop's NLMAX) */
+#define DONE_WAIT_MS	3000		/* a FENCE not answered by then is sent again (its event may be lost), */
+#define DONE_TRIES	4		/* this often */
+#define SHOWN_WAIT_MS	34		/* two refreshes at 60 Hz: the display has moved on from an image by then */
 
 static void fg_bo_gem_free(struct drm_gem_object *obj)
 {
@@ -41,42 +50,115 @@ const struct drm_gem_object_funcs fg_bo_funcs = {
 	.free = fg_bo_gem_free,
 };
 
+/* the object's descriptor off the board, and its handle free */
+static void fg_bo_destroy(struct fpgagpu_device *fdev, struct fg_bo *bo)
+{
+	int idx;
+
+	if (bo->created) {
+		mutex_lock(&fdev->bo_lock);
+		list_del(&bo->bo_link);
+		mutex_unlock(&fdev->bo_lock);
+	}
+	if (bo->created && drm_dev_enter(&fdev->drm, &idx)) {	/* no messages once the device is unplugged */
+		u8 d[4];
+
+		put_unaligned_le16(bo->board_handle, d);
+		put_unaligned_le16(0, d + 2);
+		mutex_lock(&fdev->submit_lock);
+		fg_net_send_seq(&fdev->net, T_DESTROY, d, sizeof(d), NULL, SEND_TIMEOUT_MS);
+		mutex_unlock(&fdev->submit_lock);
+		drm_dev_exit(idx);
+	}
+	fg_mem_free_handle(fdev, bo);
+}
+
+static void fg_bo_release(struct fpgagpu_device *fdev, struct fg_bo *bo)
+{
+	fg_mem_free(fdev, bo);
+	if (bo->alias_of)				/* the image whose memory it described may go now */
+		drm_gem_object_put(&bo->alias_of->base);
+	drm_gem_object_release(&bo->base);
+	kfree(bo);
+}
+
+/* the newest FENCE sent, or one of its own where commands went out after that (or `again`: the newest's event may be
+ * lost). false: nothing to wait for (none sent yet, a board's restart, the device unplugged) */
+static bool fg_newest_fence(struct fpgagpu_device *fdev, bool again, u32 *fence)
+{
+	bool sent;
+	int idx, r = 0;
+
+	if (!drm_dev_enter(&fdev->drm, &idx))
+		return false;
+	mutex_lock(&fdev->submit_lock);
+	if (again || fdev->fence_behind)
+		r = fg_send_fence(fdev, fence);
+	else
+		*fence = fdev->fence_last;
+	sent = fdev->fence_sent;
+	mutex_unlock(&fdev->submit_lock);
+	drm_dev_exit(idx);
+	return sent && r != -EIO;
+}
+
+/* until both sides have done everything sent so far. It takes as long as their work does; only a board that answers no
+ * FENCE at all for DONE_TRIES x DONE_WAIT_MS ends it */
+static void fg_wait_done(struct fpgagpu_device *fdev)
+{
+	u32 fence, now, done = READ_ONCE(fdev->net.fence_done);
+	unsigned int tries = 0;
+
+	if (!fg_newest_fence(fdev, false, &fence))
+		return;
+	while (fg_net_wait_fence(&fdev->net, fence, msecs_to_jiffies(DONE_WAIT_MS))) {
+		now = READ_ONCE(fdev->net.fence_done);
+		if (now != done) {				/* still at the work before it */
+			done = now;
+			tries = 0;
+			continue;
+		}
+		if (++tries == DONE_TRIES) {
+			dev_warn_ratelimited(fdev->drm.dev, "no answer to a FENCE: freed memory is used again without it\n");
+			return;
+		}
+		if (!fg_newest_fence(fdev, true, &fence))
+			return;
+	}
+}
+
 void fg_bo_free_work(struct work_struct *work)
 {
 	struct fpgagpu_device *fdev = container_of(work, struct fpgagpu_device, free_work);
 
 	for (;;) {
-		struct fg_bo *bo = NULL;
-		int idx;
+		struct fg_bo *bo, *next;
+		bool shown = false;
+		LIST_HEAD(bos);
 
 		spin_lock(&fdev->free_lock);
-		if (!list_empty(&fdev->bo_free)) {
-			bo = list_first_entry(&fdev->bo_free, struct fg_bo, free_link);
-			list_del(&bo->free_link);
-		}
+		list_splice_init(&fdev->bo_free, &bos);
 		spin_unlock(&fdev->free_lock);
-		if (!bo)
+		if (list_empty(&bos))
 			break;
-		if (bo->created) {
-			mutex_lock(&fdev->bo_lock);
-			list_del(&bo->bo_link);
-			mutex_unlock(&fdev->bo_lock);
+		list_for_each_entry_safe(bo, next, &bos, free_link) {
+			fg_bo_destroy(fdev, bo);
+			if (fdev->mem.one_chip && drm_mm_node_allocated(&bo->node)) {
+				shown |= bo->shown;
+				continue;			/* its memory: below */
+			}
+			list_del(&bo->free_link);
+			fg_bo_release(fdev, bo);
 		}
-		if (bo->created && drm_dev_enter(&fdev->drm, &idx)) {	/* no messages once the device is unplugged */
-			u8 d[4];
-
-			put_unaligned_le16(bo->board_handle, d);
-			put_unaligned_le16(0, d + 2);
-			mutex_lock(&fdev->submit_lock);
-			fg_net_send_seq(&fdev->net, T_DESTROY, d, sizeof(d), NULL, SEND_TIMEOUT_MS);
-			mutex_unlock(&fdev->submit_lock);
-			drm_dev_exit(idx);
+		if (list_empty(&bos))
+			continue;
+		fg_wait_done(fdev);
+		if (shown)
+			msleep(SHOWN_WAIT_MS);
+		list_for_each_entry_safe(bo, next, &bos, free_link) {
+			list_del(&bo->free_link);
+			fg_bo_release(fdev, bo);
 		}
-		fg_mem_free(fdev, bo);
-		if (bo->alias_of)			/* the image whose memory it described may go now */
-			drm_gem_object_put(&bo->alias_of->base);
-		drm_gem_object_release(&bo->base);
-		kfree(bo);
 	}
 }
 
@@ -109,7 +191,7 @@ int fpgagpu_ioctl_bo_create(struct drm_device *drm, void *data, struct drm_file 
 	struct fg_bo *orig = NULL;
 	u32 blen;
 	u8 type;
-	u64 size, addr;
+	u64 size, room, addr;
 	int r, idx;
 
 	if ((a->flags & ~FPGAGPU_BO_CREATE_ALIAS) || a->pad || (a->alias_offset && !(a->flags & FPGAGPU_BO_CREATE_ALIAS)))
@@ -173,8 +255,13 @@ int fpgagpu_ioctl_bo_create(struct drm_device *drm, void *data, struct drm_file 
 	/* board B renders in bands of up to 8 rows and loads and stores every row of the last band, past an image whose
 	 * height is no multiple of 8: those rows get memory of the image's own, or they would rewrite the next object's
 	 * bytes (and zero those that fall in the row padding of a pitch wider than the image) */
-	r = fg_mem_alloc(fdev, bo, orig ? 0 : size + (a->kind == FPGAGPU_BO_B_IMAGE ?
-						     (u64)(ALIGN(a->height, BAND_ROWS) - a->height) * a->pitch : 0));
+	room = orig ? 0 : size + (a->kind == FPGAGPU_BO_B_IMAGE ?
+				  (u64)(ALIGN(a->height, BAND_ROWS) - a->height) * a->pitch : 0);
+	r = fg_mem_alloc(fdev, bo, room);
+	if (r == -ENOSPC) {				/* freed objects may still be on their way back */
+		flush_work(&fdev->free_work);
+		r = fg_mem_alloc(fdev, bo, room);
+	}
 	if (r) {
 		if (orig)
 			drm_gem_object_put(&orig->base);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 /* Copyright (c) 2026 Dmytro Ivanysh */
 /*
- * fpgagpu_kms: board B's HDMI output as a KMS display.
+ * fpgagpu_kms: the HDMI output, board B's or the one chip's pixel side's, as a KMS display.
  *
  * One CRTC, one primary plane, one encoder and one HDMI-A connector, always connected, with board B's five video
  * modes. A framebuffer in host memory (shmem GEM: dumb buffers, the fbdev console) is copied: a plane update sends the
@@ -74,8 +74,7 @@
 #define MAX_DATA		1440		/* pixel bytes per WRITE_IMAGE datagram */
 #define WRITE_HDR		24
 
-/* the scanout image: the start of board B's host heap, room for the largest mode (1280 x 800 x 4 bytes) */
-#define SCANOUT_BASE		0x10000000u
+/* the scanout image, at fg_mem.scanout */
 #define SCANOUT_INDEX		1000
 #define SCANOUT_HANDLE		(0xC000 | SCANOUT_INDEX)	/* bit 15 board B, bit 14 image, bits 9..0 the index */
 
@@ -164,7 +163,7 @@ static int fg_create_scanout(struct fpgagpu_device *fdev, u32 fourcc, u32 w, u32
 	}
 	put_unaligned_le16(SCANOUT_HANDLE, b);
 	put_unaligned_le16(USE_SAMPLED | USE_SCANOUT | USE_TRANSFER, b + 2);
-	put_unaligned_le32(SCANOUT_BASE, b + 4);
+	put_unaligned_le32(fdev->mem.scanout, b + 4);
 	put_unaligned_le16(pitch, b + 8);
 	b[10] = fmt;
 	b[11] = 0;					/* origin top-left, one sample */
@@ -194,6 +193,7 @@ static void fg_present(struct fpgagpu_device *fdev, u16 handle, bool wait)
 	put_unaligned_le16(handle, b);
 	put_unaligned_le16(0, b + 2);
 	put_unaligned_le32(++fdev->kms.frame_id, b + 4);
+	fdev->fence_behind = true;
 	if (fg_net_send_seq(&fdev->net, T_PRESENT, b, sizeof(b), &seq, SEND_TIMEOUT_MS)) {
 		drm_warn(&fdev->drm, "PRESENT of image 0x%04x was not sent\n", handle);
 		return;
@@ -305,6 +305,7 @@ static void fg_plane_atomic_update(struct drm_plane *plane, fg_atomic_t *state)
 	mutex_lock(&fdev->submit_lock);			/* not in the middle of a SUBMIT's frame */
 	if (bo) {
 		/* a flip: no wait for board B's answer, which comes with its next frame */
+		bo->shown = true;
 		if (fdev->kms.shown != bo->board_handle || fdev->kms.need_present)
 			fg_present(fdev, bo->board_handle, false);
 		fdev->kms.need_present = false;

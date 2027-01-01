@@ -12,6 +12,8 @@
 //               its sub-message index (B echoes the CMD header's byte 3)
 //   +SKIP       every FLUSH with flags bit 10: A leaves out the bands with nothing binned that the clear does not reach (the
 //               same image); A's STATUS word 122 must count ab_<seed>_skip_count.hex bands per frame A walked
+//   +ABORT / +LOSTABORT / +TOABORT / +TOTAIL / +TOSYNC / +SYNCABORT   frames given up or kept (described at their code);
+//               +TOABORT needs the bench compiled with TB_RS_AHEAD9
 `default_nettype none
 module tb_two_boards3d;
     import net_pkg::*;
@@ -58,6 +60,13 @@ module tb_two_boards3d;
     end
 
     // ---------------- board A ----------------
+    // The link port's run-ahead FIFO: the board's 4 098 beats hold a whole frame of these scenes, so A's walk ends while B
+    // has taken little of it. TB_RS_AHEAD9: 514 beats, with which the walk of a frame B does not take stays blocked (+TOABORT).
+`ifdef TB_RS_AHEAD9
+    localparam int RS_AHEAD_AW = 9;
+`else
+    localparam int RS_AHEAD_AW = 12;
+`endif
     localparam [47:0] BMAC = 48'h00_0a_35_01_02_03, HMAC = 48'h02_00_00_00_00_01;
     localparam [31:0] BIP  = 32'hC0A8010A, HIP = 32'hC0A80170;
     localparam [15:0] HPORT = 16'd40000;
@@ -79,7 +88,7 @@ module tb_two_boards3d;
                    .SNAP_CYCLES(2000), .JTAG_STATUS(1'b0), .DHCP(1'b0),   // the fixed address at once (tb_dhcp tests DHCP)
                    .LINK_MHZ(100), .LINK_GUARD(3000), .LINK_MMCM_RST(20_000), .LINK_IDLE_TO(200_000), .LINK_TRAIN_WORDS(256),
                    .LINK_RETRY(20_000), .LINK_RELOCK(50_000), .LINK_RWIN(200_000), .KEEPALIVE(20_000), .B_ALIVE(100_000),
-                   .RENDER_TIMEOUT(200_000), .LINK_SIM_SHIFTER(1'b1)) da (     // a frame B does not take is given up after 2 ms
+                   .RENDER_TIMEOUT(200_000), .RS_AHEAD_AW(RS_AHEAD_AW), .LINK_SIM_SHIFTER(1'b1)) da (     // a frame B does not take is given up after 2 ms
         .clk_sys(clkA), .rst_sys(rstA), .calib_done(calA), .clk_idelay(clk200A),
         .rgmii_rxc(rxc), .rgmii_rx_ctl(rx_ctl), .rgmii_rxd(rxd), .rgmii_txc(txc), .rgmii_tx_ctl(tx_ctl), .rgmii_txd(txd),
         .phy_rstn(phy_rstn), .mdc(mdc), .mdio_o(mdio_o), .mdio_oe(mdio_oe), .mdio_i(mdio),
@@ -261,8 +270,8 @@ module tb_two_boards3d;
 
     // ---------------- a state monitor while the frame renders (every 500 us of sim time) ----------------
     bit in_frame = 0;
-    bit lost_abort = 0, to_abort = 0, sync_abort = 0, held = 0, lost_armed = 0;   // +LOSTABORT / +TOABORT / +SYNCABORT below
-    // B held (+LOSTABORT / +TOABORT / +SYNCABORT), then let go: B stopped — no CMD word and no render beat taken for 3 ms
+    bit lost_abort = 0, to_abort = 0, sync_abort = 0, to_tail = 0, to_sync = 0, held = 0, lost_armed = 0;   // +LOSTABORT / +TOABORT / +TOTAIL / +TOSYNC / +SYNCABORT below
+    // B held (those cases), then let go: B stopped — no CMD word and no render beat taken for 3 ms
     // while busy (a frame here takes < 2 ms), the board's hang
     initial begin
         reg [31:0] c0, r0; int still = 0;
@@ -273,8 +282,8 @@ module tb_two_boards3d;
             still = (c0 == db.u_lport.consumed && r0 == db.u_lport.rs_consumed && db.u_cp.busy) ? still + 1 : 0;
             if (still == 3) begin
                 $display("tb_two_boards3d: B HUNG at %0t: command processor st %0d (busy %b), b_render ms %0d (busy %b), render buffer %0d beats, A sent %0d / B consumed %0d beats, CMD words unconsumed %0d, B frames %0d, A dispatcher st %0d",
-                         $time, db.u_cp.st, db.u_cp.busy, db.u_render.ms, db.u_render.busy, db.u_lport.rsf_cnt, da.u_lport.rs_sent, da.u_lport.rs_consumed,
-                         da.u_lport.sent - da.u_lport.consumed, db.rd_frames, da.u_disp.st);
+                         $time, db.u_cp.u_seq.st, db.u_cp.busy, db.u_render.u_seq.ms, db.u_render.busy, db.u_lport.u_rbuf.rsf_cnt, da.u_lport.rs_sent, da.u_lport.rs_consumed,
+                         da.u_lport.sent - da.u_lport.consumed, db.rd_frames, da.u_disp.u_seq.st);
                 $display("TB_FAIL tb_two_boards3d: B hung");
                 $finish;
             end
@@ -284,13 +293,13 @@ module tb_two_boards3d;
         #500us;
         if (in_frame)
             $display("MON @%0t: A disp st %0d g_busy %b render st %0d band %0d quads %0d | link rs_sent %0d consumed %0d pkts %0d fifo %0d ts %0d synced %b | B rs buffered %0d quads %0d tris %0d frames %0d cp busy %b draws %0d",
-                     $time, da.u_disp.st, da.g_busy, da.u_geom.u_rn.st, da.u_geom.u_rn.band, da.u_geom.c_quads,
-                     da.u_lport.rs_sent, da.u_lport.rs_consumed, da.u_lport.c_rs_pkts, da.u_lport.rsf_cnt, da.u_lport.ts, da.u_lport.synced,
-                     db.u_lport.rsf_cnt, db.rd_quads, db.rd_tris, db.rd_frames, db.cp_busy, db.cp_draws);
+                     $time, da.u_disp.u_seq.st, da.g_busy, da.u_geom.u_rn.u_walk.st, da.u_geom.u_rn.u_walk.band, da.u_geom.c_quads,
+                     da.u_lport.rs_sent, da.u_lport.rs_consumed, da.u_lport.c_rs_pkts, da.u_lport.rsf_cnt, da.u_lport.u_tx.ts, da.u_lport.synced,
+                     db.u_lport.u_rbuf.rsf_cnt, db.rd_quads, db.rd_tris, db.rd_frames, db.cp_busy, db.cp_draws);
         if (in_frame)
             $display("MON2: A lport rx st %0d rd_pend %b evq %0d/%0d o_pend %b cmd sent %0d consumed %0d ys %0d | B lport tx st %0d tx_valid %b rs_rcvd %0d rs_consumed %0d rs_reported %0d cmd rcvd %0d consumed %0d | B rd_errs %0d cp cmds %0d errs %0d | host acks %0d events %0d",
-                     da.u_lport.rs, da.u_lport.rd_pend, da.u_lport.ev_w, da.u_lport.ev_r, da.u_lport.o_pend, da.u_lport.sent, da.u_lport.consumed, da.u_lport.ys,
-                     db.u_lport.xs, db.u_lport.tx_valid, db.u_lport.rs_rcvd, db.u_lport.rs_consumed, db.u_lport.rs_reported, db.u_lport.rcvd, db.u_lport.consumed,
+                     da.u_lport.rs, da.u_lport.rd_pend, da.u_lport.u_evq.ev_w, da.u_lport.u_evq.ev_r, da.u_lport.u_evq.o_pend, da.u_lport.sent, da.u_lport.consumed, da.u_lport.ys,
+                     db.u_lport.u_tx.xs, db.u_lport.tx_valid, db.u_lport.u_acct.rs_rcvd, db.u_lport.rs_consumed, db.u_lport.u_tx.rs_reported, db.u_lport.u_acct.rcvd, db.u_lport.consumed,
                      db.rd_errs, db.cp_cmds, db.cp_errs, n_ack, ev_seq.size());
     end
 
@@ -395,7 +404,7 @@ module tb_two_boards3d;
             expect_event(sbad, EV_ERROR, {24'h0, ERR_HANDLE}, 1, 6000, ix);
             t = 0; while (da.u_lport.rs_sent != da.u_lport.rs_consumed && t < 400_000) begin @(posedge clkA); t++; end
             $display("tb_two_boards3d: rejected FLUSH: ERR_HANDLE from B at %0t after its frame was dropped; A beats in flight %0d, B render buffer %0d, B frames %0d",
-                     $time, da.u_lport.rs_sent - da.u_lport.rs_consumed, db.u_lport.rsf_cnt, db.rd_frames);
+                     $time, da.u_lport.rs_sent - da.u_lport.rs_consumed, db.u_lport.u_rbuf.rsf_cnt, db.rd_frames);
             if (da.u_lport.rs_sent != da.u_lport.rs_consumed) fail("render beats of the rejected frame still in flight");
             n_abort_ev = 1;
         end
@@ -409,12 +418,19 @@ module tb_two_boards3d;
         //                  frames render (a SYNC would empty B's render buffer and B would wait for ever at that FLUSH:
         //                  TB_FAIL "B hung").
         //      +TOABORT    A gives the frame up after RENDER_TIMEOUT (2 ms here): it ends in-band (FRAME_END with its abort
-        //                  bit), B pairs it with the FLUSH: ERR_RENDER from A, the second frame below bit-exact.
+        //                  bit), B pairs it with the FLUSH: ERR_RENDER from A, the second frame below bit-exact. The walk must
+        //                  still run at the timeout: compile with TB_RS_AHEAD9 (the frame then does not fit A's FIFOs).
+        //      +TOTAIL     the walk has ended, the frame's tail waits in A's run-ahead FIFO: the first timeout leaves the
+        //                  frame alone (nothing to end in-band), B is let go before the second: no error, no SYNC, both
+        //                  frames render.
+        //      +TOSYNC     as +TOTAIL, but B stays held: after twice the timeout A re-syncs the credit, the SYNC drops the
+        //                  queued tail and B's FLUSH: ERR_RENDER from A, the second frame bit-exact.
         //      +SYNCABORT  A re-syncs the credit (as when B restarts: CREDIT "restarted"): the SYNC empties B's render
         //                  buffer, A drops the frame, B drops the FLUSH older than the SYNC: ERR_RENDER from A, the second
         //                  frame bit-exact.
         lost_abort = $test$plusargs("LOSTABORT"); to_abort = $test$plusargs("TOABORT"); sync_abort = $test$plusargs("SYNCABORT");
-        held = lost_abort || to_abort || sync_abort;
+        to_tail = $test$plusargs("TOTAIL"); to_sync = $test$plusargs("TOSYNC");
+        held = lost_abort || to_abort || sync_abort || to_tail || to_sync;
         if (held) begin
             @(negedge clkB); force db.u_lport.c_ready = 1'b0; force db.u_cp.c_valid = 1'b0;
             rs0 = da.u_lport.rs_sent; sy0 = db.u_lport.c_sync;
@@ -428,26 +444,47 @@ module tb_two_boards3d;
             if (lost_abort) begin
                 @(negedge clkA); force da.u_disp.link_ok = 1'b0; repeat (20) @(negedge clkA); release da.u_disp.link_ok;
                 repeat (20_000) @(posedge clkA);
-                if (da.u_disp.r_aborted || db.u_lport.c_sync != sy0) fail("the link drop gave the frame up");
+                if (da.u_disp.u_rmon.r_aborted || db.u_lport.c_sync != sy0) fail("the link drop gave the frame up");
             end else if (to_abort) begin
-                t = 0; while (!da.u_disp.r_aborted && t < 400_000) begin @(posedge clkA); t++; end
-                if (!da.u_disp.r_aborted) fail("no RENDER_TIMEOUT abort while B is held");
+                t = 0; while (!da.u_disp.u_rmon.r_aborted && da.u_disp.u_rmon.r_active && t < 400_000) begin @(posedge clkA); t++; end
+                if (!da.u_disp.u_rmon.r_aborted) fail("no RENDER_TIMEOUT abort while B is held (the walk must still run then: TB_RS_AHEAD9)");
                 repeat (2000) @(posedge clkA);
                 if (db.u_lport.c_sync != sy0) fail("a SYNC after the timeout abort");
+            end else if (to_tail || to_sync) begin
+                t = 0; while (da.g_rwalk && t < 400_000) begin @(posedge clkA); t++; end
+                if (da.g_rwalk || !da.rs_held || !da.u_disp.u_rmon.r_active || da.u_disp.u_rmon.rt >= 200_000)
+                    fail($sformatf("the walk did not end with its tail queued before the timeout (walk %b, tail %b, monitor %b at %0d cycles)",
+                                   da.g_rwalk, da.rs_held, da.u_disp.u_rmon.r_active, da.u_disp.u_rmon.rt));
+                t = 0; while (da.u_disp.u_rmon.rt < 202_000 && da.u_disp.u_rmon.r_active && t < 400_000) begin @(posedge clkA); t++; end
+                if (!da.u_disp.u_rmon.r_active || da.u_disp.u_rmon.r_aborted || db.u_lport.c_sync != sy0 || !da.rs_held)
+                    fail($sformatf("the queued frame did not outlast the first timeout (monitor %b, aborted %b, SYNCs %0d, tail %b)",
+                                   da.u_disp.u_rmon.r_active, da.u_disp.u_rmon.r_aborted, db.u_lport.c_sync - sy0, da.rs_held));
+                if (to_sync) begin
+                    t = 0; while (db.u_lport.c_sync == sy0 && t < 400_000) begin @(posedge clkA); t++; end
+                    if (db.u_lport.c_sync == sy0) fail("no re-sync after twice the timeout");
+                    t = 0; while (!da.u_disp.u_rmon.r_aborted && t < 400_000) begin @(posedge clkA); t++; end
+                    if (!da.u_disp.u_rmon.r_aborted) fail("the queued frame was not dropped with the SYNC");
+                end
             end else begin
-                @(negedge clkA); force da.u_lport.y_restart = 1'b1; @(negedge clkA); release da.u_lport.y_restart;
+                @(negedge clkA); force da.u_lport.u_rx.y_restart = 1'b1; @(negedge clkA); release da.u_lport.u_rx.y_restart;
                 t = 0; while (db.u_lport.c_sync == sy0 && t < 400_000) begin @(posedge clkA); t++; end
                 if (db.u_lport.c_sync == sy0) fail("no SYNC on B after the re-sync");
-                t = 0; while (!da.u_disp.r_aborted && t < 400_000) begin @(posedge clkA); t++; end
-                if (!da.u_disp.r_aborted) fail("the frame was not dropped with the SYNC");
+                t = 0; while (!da.u_disp.u_rmon.r_aborted && t < 400_000) begin @(posedge clkA); t++; end
+                if (!da.u_disp.u_rmon.r_aborted) fail("the frame was not dropped with the SYNC");
             end
             $display("tb_two_boards3d: B held at %0t: b_render ms %0d, render buffer %0d beats, %0d beats sent, A aborted %b, SYNCs on B %0d",
-                     $time, db.u_render.ms, db.u_lport.rsf_cnt, da.u_lport.rs_sent - rs0, da.u_disp.r_aborted, db.u_lport.c_sync - sy0);
+                     $time, db.u_render.u_seq.ms, db.u_lport.u_rbuf.rsf_cnt, da.u_lport.rs_sent - rs0, da.u_disp.u_rmon.r_aborted, db.u_lport.c_sync - sy0);
             @(negedge clkB); release db.u_lport.c_ready; release db.u_cp.c_valid;
             lost_armed = 1;
-            if (!lost_abort) begin
+            if (to_abort || sync_abort || to_sync) begin
                 expect_event(sflush, EV_ERROR, {24'h0, ERR_RENDER}, 1, 6000, ix);
                 n_abort_ev = 1;
+            end
+            if (to_tail) begin                                    // the frame ends as any other, well before the re-sync
+                t = 0; while (da.u_disp.u_rmon.r_active && t < 190_000) begin @(posedge clkA); t++; end
+                if (da.u_disp.u_rmon.r_active || da.u_disp.u_rmon.r_aborted || db.u_lport.c_sync != sy0)
+                    fail($sformatf("the queued frame did not end cleanly once B took it (monitor %b, aborted %b, SYNCs %0d)",
+                                   da.u_disp.u_rmon.r_active, da.u_disp.u_rmon.r_aborted, db.u_lport.c_sync - sy0));
             end
         end
         if (!$test$plusargs("ONEFRAME")) begin
@@ -522,7 +559,7 @@ module tb_two_boards3d;
                 if (fd != 0) $fclose(fd);
             end
             $display("tb_two_boards3d: A left out %0d bands in %0d frames (%0d per frame expected)", st_w[122], n_walked, nsk);
-            if (!lost_abort && !to_abort && !sync_abort && st_w[122] != 32'(nsk * n_walked))
+            if (!lost_abort && !to_abort && !sync_abort && !to_sync && st_w[122] != 32'(nsk * n_walked))
                 fail($sformatf("A left out %0d bands, %0d expected", st_w[122], nsk * n_walked));
         end
         if (st_w[87][31:16] != 0) fail("render beats still in flight");
@@ -532,6 +569,6 @@ module tb_two_boards3d;
         $finish;
     end
     initial begin #400ms; $display("TB_FAIL tb_two_boards3d TIMEOUT: dispatcher st %0d g_busy %b render st %0d beats sent %0d consumed %0d B quads %0d",
-                                    da.u_disp.st, da.g_busy, da.u_geom.u_rn.st, da.u_lport.rs_sent, da.u_lport.rs_consumed, db.rd_quads); $finish; end
+                                    da.u_disp.u_seq.st, da.g_busy, da.u_geom.u_rn.u_walk.st, da.u_lport.rs_sent, da.u_lport.rs_consumed, db.rd_quads); $finish; end
 endmodule
 `default_nettype wire

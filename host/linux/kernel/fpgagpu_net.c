@@ -275,6 +275,12 @@ static void fg_rx_read_data(struct fg_net *n, u32 tag, u32 off, const u8 *d, u32
 	rd->last_data = ktime_get();
 }
 
+/* one chip restarts as a whole: whatever shows it, both sides lost what they had */
+static unsigned int fg_lost_sides(const struct fg_net *n, unsigned int lost)
+{
+	return lost && FG_ONE_CHIP(n->status[FG_ST_FLAGS]) ? FG_LOST_A | FG_LOST_B : lost;
+}
+
 /* A STATUS reply against the last one: has a board restarted? Called with the lock held.
  *   Board A: its uptime is short of the last one plus the time since (2 s and 0.1 % of slack; the host's clock may
  *   stand still while a virtual machine is paused, which makes the board look older, never younger), or the sequence
@@ -320,7 +326,7 @@ static void fg_status_watch(struct fg_net *n, ktime_t now)
 		n->b_frames_valid = true;
 	}
 	if (lost) {
-		n->lost |= lost;
+		n->lost |= fg_lost_sides(n, lost);
 		n->restarts += count;
 	}
 }
@@ -329,7 +335,7 @@ static void fg_status_watch(struct fg_net *n, ktime_t now)
 void fg_net_set_lost(struct fg_net *n, unsigned int lost)
 {
 	mutex_lock(&n->lock);
-	n->lost |= lost & (FG_LOST_A | FG_LOST_B);
+	n->lost |= fg_lost_sides(n, lost & (FG_LOST_A | FG_LOST_B));
 	n->restarts++;
 	mutex_unlock(&n->lock);
 	wake_up_all(&n->wq);

@@ -4,7 +4,7 @@ exposed a lost read in board A's vertex feed: the feed and the assembler busy, t
 tb_a_stress, which checks progress only (no record golden): every frame must reach its end and the stream its FENCE.
 
   python3 tools/a_stress_gen.py <seed> [--ndraw N] [--frames F] [--tag T] [--big P] [--lines P] [--reload P] [--nocull]
-                                       [--mesh P [--far P] [--meshmin N] [--meshmax N]]
+                                       [--mesh P [--far P] [--meshmin N] [--meshmax N] [--walk S]] [--fsmask M]
      -> tools/gen/as_<tag><seed>_cmds.hex (ingress-queue bursts, as a_setup_ref.write_cmds), tools/gen/av_<tag><seed>_ddr.hex
      --big: share of large model draws (40-400 vertices); --lines: lines / points; --reload: a VS_PROGRAM after a draw (the
      stage drains); --mesh: indexed model meshes (glDrawElements) whose indices reuse vertices far back (--far: the share)
@@ -12,6 +12,18 @@ tb_a_stress, which checks progress only (no record golden): every frame must rea
      hl1  --ndraw 600 --frames 2                hl2  --ndraw 800 --frames 2 --big 0.15
      hl4  --ndraw 800 --frames 2 --reload 0.08  hl6  --ndraw 600 --frames 3
      hl21 --ndraw 300 --frames 1 --mesh 0.9 --meshmin 34 --meshmax 90 --far 0.4
+  A stream shaped like a Quake 3 engine's frame (meshes of ~60 vertices, two varyings; tb_a_stress +HOPROF profiles it):
+     oa33 --tag oa --ndraw 60 --frames 1 --mesh 0.9 --meshmin 34 --meshmax 90 --fsmask 3 --walk 0.05 --far 0.03
+     --fsmask: every draw's read-varying mask (default: drawn per draw from the library's usual sets); --walk: a mesh's
+     vertices lie a short step apart (small triangles, a light back) instead of anywhere in the view
+  The same engine's frame as its draws reach the geometry side one at a time (tb_a_stress +PACE +BPROF: the profile counters
+  the host reads, to set beside a board's):
+     oa48 --tag oa --ndraw 94 --frames 1 --mesh 0.9 --faces 0.17 --meshmin 20 --meshmax 61 --fsmask 7 --walk 0.05 --far 0.03
+          --reload 0.44 --lines 0 --big 0 --prog tests/av_game_vs.sasm --gamelay --pace 3.9 --near 0.2 --nearstep 4
+     --faces: this share of the meshes are batches of a map's faces (polygons with vertices of their own); --prog: the vertex
+     program's source; --gamelay: a game's arrays (position, colour bytes, one or two texture coordinates); --pace: writes
+     tools/gen/as_<tag><seed>_gap.hex, every draw's arrival this many cycles per stream byte after the one before it;
+     --near (with --nearstep, a multiple of --walk): this share of the meshes cross the eye plane, their triangles are clipped
 
 What the GL library sends (gl_draw.c emit_one): every draw INDEXED, u16 indices rebased to the draw's lowest vertex, a
 triangles / lines / points LIST (to_list: GL_POLYGON -> (i, i+1, 0), GL_QUADS -> two per quad, strips and fans unrolled), the
@@ -47,6 +59,13 @@ def to_list(kind, n, rng=None):
             for _ in range(3):
                 out.append(rng.randrange(n) if rng.random() < FAR else max(0, min(n - 1, c + rng.randrange(-3, 3))))
         return 0, out
+    if kind == 'faces':                                         # a batch of a map's faces: polygons of 3 .. 6 vertices of their own, each a fan
+        out = []; v = 0
+        while n - v >= 3:
+            k = min(n - v, rng.choice([3, 4, 4, 4, 4, 4, 5, 6]))
+            out += [x for i in range(1, k - 1) for x in (v, v + i, v + i + 1)]
+            v += k
+        return 0, out
     if kind == 'polygon': return 0, [x for i in range(1, n - 1) for x in (i, i + 1, 0)]
     if kind == 'quads':   return 0, [x for i in range(0, n - 3, 4) for x in (i, i + 1, i + 3, i + 1, i + 2, i + 3)]
     if kind == 'strip':   return 0, [x for i in range(n - 2) for x in ((i + 1, i, i + 2) if i & 1 else (i, i + 1, i + 2))]
@@ -66,13 +85,22 @@ def main():
     global FAR
     FAR = arg(a, '--far', FAR, float)
     mesh_n = (arg(a, '--meshmin', 20), arg(a, '--meshmax', 300))
+    fs_fixed = arg(a, '--fsmask', None, lambda s: int(s, 0))    # every draw reads these varyings (drawn after the random choice: the stream's other values stay)
+    walk = arg(a, '--walk', 0.0, float)                         # a mesh's vertices step this far (clip units) from one to the next: small triangles
+    p_faces = arg(a, '--faces', 0.0, float)                     # this share of the mesh draws are batches of faces (about as many indices, 4 x the vertices)
+    prog = arg(a, '--prog', os.path.join(GEN, '..', '..', 'tests', 'av_vs.sasm'), str)   # the vertex program's source
+    game_lay = '--gamelay' in a                                 # a game's arrays: position, colour bytes (mostly), one or two texture coordinates
     rng = random.Random(seed * 7919 + 13)
     memb = {}
+    nvert_all = sbytes = nload = 0
+    pace = arg(a, '--pace', 0.0, float)                         # a draw's commands arrive this many cycles per stream byte after the previous draw's (tb_a_stress +PACE)
+    p_near, near_k = arg(a, '--near', 0.0, float), arg(a, '--nearstep', 12.0, float)   # meshes whose vertices step near_k x --walk: triangles that cross the clip planes
+    marks = []
 
     def putb(addr, bs):
         for k, v in enumerate(bs): memb[addr + k] = v
     # ---- the program buffer (tests/av_vs.sasm, the bench program of tb_a_vertex)
-    words, _ = isa64.assemble(open(os.path.join(GEN, '..', '..', 'tests', 'av_vs.sasm')).read().splitlines(), vs=True)
+    words, _ = isa64.assemble(open(prog).read().splitlines(), vs=True)
     for k, w in enumerate(words):
         putb(4 * (PROG_W + 2 * k), (w & 0xFFFFFFFF).to_bytes(4, 'little')); putb(4 * (PROG_W + 2 * k + 1), (w >> 32).to_bytes(4, 'little'))
     bursts = []; seq = [0]
@@ -106,6 +134,8 @@ def main():
             elif r < p_mesh + p_lines + p_big: kind = rng.choice(['tris', 'strip', 'fan'])
             else: kind = rng.choice(['quads', 'quads', 'polygon', 'polygon', 'polygon', 'tris', 'strip', 'fan'])
             if kind == 'mesh': nv = rng.randrange(*mesh_n)
+            if kind == 'mesh' and p_faces and rng.random() < p_faces: kind = 'faces'; nv *= 4
+            elif kind == 'mesh': pass
             elif kind in ('tris', 'strip', 'fan') and p_mesh + p_lines <= r < p_mesh + p_lines + p_big: nv = rng.randrange(40, 400)
             elif kind == 'quads': nv = 4 * rng.choice([1, 1, 1, 2, 3, 8, 20])
             elif kind == 'polygon': nv = rng.choice([3, 4, 4, 4, 5, 6, 7, 8, 12, 16, 24])
@@ -122,6 +152,15 @@ def main():
             lay[2] = (2, T_FLOAT, 0)
             if rng.random() < 0.6: lay[3] = (2, T_FLOAT, 0)      # the lightmap's coordinates
             if rng.random() < 0.15: lay[4] = (2, T_FLOAT, 0)     # a detail texture
+            if game_lay:
+                lay = {0: (3, T_FLOAT, 0), 2: (2, T_FLOAT, 0)}
+                if rng.random() < 0.85: lay[1] = (4, T_UBYTE, 1)
+                if rng.random() < 0.35: lay[3] = (2, T_FLOAT, 0)
+            wk = walk                                           # (--near: this share of the meshes are large triangles close to the eye)
+            if p_near and kind in ('mesh', 'faces') and rng.random() < p_near: wk = walk * near_k
+            dbytes = 2 * len(idx) + sum(nv * s[0] * ESZ[s[1]] for s in lay.values())
+            nvert_all += nv; sbytes += dbytes
+            if marks and marks[-1][1] is None: marks[-1][1] = max(1, int(dbytes * pace))
             for slot in range(5):
                 if slot not in lay:
                     if desc[slot][0]:                           # an array turned off: its constant
@@ -133,7 +172,12 @@ def main():
                 if sp + nv * stride + 64 > STR_SZ: sp = 0        # the stream wraps
                 off = sp; sp = (sp + nv * stride + 3) & ~3
                 for v in range(nv):
-                    if slot == 0: vals = [rng.uniform(-2, 2), rng.uniform(-2, 2), rng.uniform(-1, 1), 1.0]
+                    if slot == 0:
+                        vals = [rng.uniform(-2, 2), rng.uniform(-2, 2), rng.uniform(-1, 1), 1.0]
+                        if wk and kind in ('mesh', 'faces'):    # a model's surface: every vertex a short step from the one before it
+                            wpos = vals[:3] if v == 0 else [max(-2.0, min(2.0, wpos[0] + wk * vals[0] / 2)), max(-2.0, min(2.0, wpos[1] + wk * vals[1] / 2)),
+                                                            max(-1.0, min(1.0, wpos[2] + wk * vals[2]))]
+                            vals = wpos + [1.0]
                     elif slot == 1: vals = [rng.uniform(0, 1) for _ in range(4)]
                     else: vals = [rng.uniform(-2, 4) for _ in range(2)]
                     for c in range(sz): putb(4 * STR_W + off + v * stride + c * ESZ[ty], encode(vals[c], ty, nm))
@@ -149,6 +193,7 @@ def main():
                    [fb(rng.uniform(-0.1, 0.1)), fb(0.45 + rng.uniform(-0.1, 0.1)), fb(rng.uniform(-0.1, 0.1)), fb(rng.uniform(-0.2, 0.2))],
                    [fb(rng.uniform(-0.1, 0.1)), fb(rng.uniform(-0.1, 0.1)), fb(0.4), fb(rng.uniform(-0.2, 0.2))],
                    [fb(rng.uniform(-0.15, 0.15)), fb(rng.uniform(-0.15, 0.15)), fb(rng.uniform(-0.45, 0.3)), fb(1.0)]]
+            if wk != walk: mvp[3] = [fb(0.5), fb(0.5), fb(0.0), fb(0.2)]   # the eye plane runs through the mesh: its triangles are clipped
             nu = rng.choice([4, 4, 4, 8, 12, 24])
             rows = mvp + [[fb(rng.uniform(-1, 1)) for _ in range(4)] for _ in range(nu - 4)]
             cmd('VS_UNIFORMS', [(nu << 16) | 0] + [c for row in rows for c in row])
@@ -157,11 +202,13 @@ def main():
                 did = (did + 1) & 0x1FFF or 1
                 cull = 0 if '--nocull' in a else rng.choice([0, 0, 1, 2])
                 fsmask = rng.choice([0x27, 0x27, 0x03, 0x01, 0x07])
+                if fs_fixed is not None: fsmask = fs_fixed
                 lw = rng.choice([1, 1, 2])
                 cmd('VS_STATE', vp[:4] + [cull | (rng.randrange(2) << 8) | (lw << 9) | (fsmask << 16), wid | (hgt << 16), did] + vp[4:] + gb)
             cmd('DRAW', [mode | (1 << 8), H_IDX, ioff, 0, len(idx)])
             nprim += len(idx) // (3 if mode == 0 else 2 if mode == 4 else 1); nidx_all += len(idx)
-            if rng.random() < p_reload: cmd('VS_PROGRAM', [H_PROG, 0, len(words)])   # a program change (the stage drains)
+            marks.append([len(bursts), None])                   # the next draw's commands start here (its program change first)
+            if rng.random() < p_reload: cmd('VS_PROGRAM', [H_PROG, 0, len(words)]); nload += 1   # a program change (the stage drains)
     cmd('FENCE', [0x5EED])
     name = f"{tag}{seed}"
     with open(f"{GEN}/as_{name}_cmds.hex", 'w') as fh:
@@ -170,8 +217,13 @@ def main():
     for ad, v in memb.items(): bs[ad >> 5] = bs.get(ad >> 5, 0) | (v << (8 * (ad & 31)))
     with open(f"{GEN}/av_{name}_ddr.hex", 'w') as fh:
         for b in sorted(bs): fh.write(f"{b:08x} {bs[b]:064x}\n")
+    if pace:
+        with open(f"{GEN}/as_{name}_gap.hex", 'w') as fh:
+            for at, gap in marks:
+                if gap is not None: fh.write(f"{at} {gap}\n")
     print(f"as_{name}: {frames} frame(s) x {ndraw} draws, {nprim} primitives, {nidx_all} indices, {len(bursts)} queue bursts, {len(bs)} DDR bursts; "
-          f"kinds {dict(sorted(kinds.items()))}")
+          f"kinds {dict(sorted(kinds.items()))}; {nvert_all} vertices in the arrays ({nvert_all / max(1, nidx_all):.3f} per index), "
+          f"{sbytes / max(1, nidx_all):.1f} stream bytes per index, {nload} program loads, a {len(words)}-instruction program")
 
 
 if __name__ == '__main__': main()

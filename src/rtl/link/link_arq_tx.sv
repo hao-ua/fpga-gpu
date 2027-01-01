@@ -10,7 +10,7 @@
 // boundaries; control packets are not numbered and not retransmitted (ACKs are cumulative).
 // The timeout only runs while our own receiver is trained (`our_up`): until then the far framer is
 // in TRAIN mode and cannot deliver its ACKs, so a timeout would only resend packets the far side
-// already has (without this gate, about 4 timeouts x 15 duplicates at every link-up on hardware).
+// already has.
 //
 // Beat layout: data[31:0] is the header word of a packet's first beat; bit W-1 = last; for the
 // 64-bit lane bit W-2 = cnt2 (W = 66), for the 32-bit lane W = 33.
@@ -106,7 +106,7 @@ module link_arq_tx #(
     // middle of a packet: nothing left to send, user data waiting, and the ring full so the rest of
     // the packet cannot arrive before ACKs free space — then `abort` makes the framer terminate the
     // dangling packet with a LAST beat. A ring that is merely momentarily empty (the producer is
-    // not faster than the lane — the normal case on hardware) is NOT a reason to abort: the packet
+    // not faster than the lane, the normal case) is NOT a reason to abort: the packet
     // completes and the rewind follows at its boundary. On relink the framer is at a header anyway,
     // so that rewind is immediate.
     reg        rw_pend = 0;

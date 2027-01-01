@@ -103,15 +103,17 @@ module scan_reader #(
     reg  [4:0]  l_off;                       // pixel offset of the row's first pixel inside its first burst
     reg  [24:0] i_b;                         // next burst index to issue
     reg  [7:0]  i_cnt;                       // bursts of the line still to issue
-    reg  [7:0]  n_iss, n_pop;                // since the last restart (credit), wrap-safe
+    reg  [7:0]  infl;                        // bursts issued and not yet taken by the drain walker, since the last restart
+    reg         room, i_nz;                  // infl < IBN, i_cnt != 0: REGISTERS, so that r_en is three flags (the
+                                             // arbiter's grant to every other port follows it)
     reg  [7:0]  n_out, disc;                 // reads outstanding at the arbiter / of those, to discard
 
     wire restart    = run & (~run_q | frame_sync);
     assign frame_start = restart;
     wire line_start = (ist == I_LINE) & ~restart & (iy != mode_h);
     wire adopt      = pv & ((restart) | (line_start & p_now));
-    wire [7:0] infl = n_iss - n_pop;
-    assign r_en   = (ist == I_ISSUE) && (i_cnt != 8'd0) && (infl < 8'(IBN));
+    wire [7:0] infl_p = infl + 8'd1, infl_m = infl - 8'd1;
+    assign r_en   = (ist == I_ISSUE) && i_nz && room;
     assign r_addr = {1'b0, i_b, 3'b000};
     wire iss = r_en & r_rdy;
 
@@ -134,7 +136,7 @@ module scan_reader #(
         pres_done <= 1'b0; lb_frame_start <= 1'b0;
         if (rst) begin
             ist <= I_STOP; run_q <= 1'b0; iy <= 0; pv <= 1'b0; p_now <= 1'b0; cur_valid <= 1'b0; cur_tag <= 0;
-            c_dropped <= 0; n_iss <= 0; n_pop <= 0; n_out <= 0; disc <= 0; i_cnt <= 0;
+            c_dropped <= 0; infl <= 0; room <= (8'd0 < 8'(IBN)); n_out <= 0; disc <= 0; i_cnt <= 0; i_nz <= 1'b0;
             c_base <= 0; c_pitch <= 0; c_w <= 0; c_h <= 0; c_fmt <= 2'd0; c_org <= 1'b0; f_pal <= 1'b0;
         end else begin
             run_q <= run;
@@ -154,15 +156,14 @@ module scan_reader #(
             n_out <= n_out + (iss ? 8'd1 : 8'd0) - (r_valid ? 8'd1 : 8'd0);
             if (restart) disc <= n_out + (iss ? 8'd1 : 8'd0) - (r_valid ? 8'd1 : 8'd0);
             else if (r_valid && disc != 8'd0) disc <= disc - 8'd1;
-            if (restart) begin n_iss <= 0; n_pop <= 0; end
-            else begin
-                if (iss) n_iss <= n_iss + 8'd1;
-                if (ib_pop) n_pop <= n_pop + 8'd1;
-            end
+            // the count one up and one down stand ready with their flags: the grant and the pop only select
+            if (restart) begin infl <= 0; room <= (8'd0 < 8'(IBN)); end
+            else if (iss && !ib_pop) begin infl <= infl_p; room <= (infl_p < 8'(IBN)); end
+            else if (ib_pop && !iss) begin infl <= infl_m; room <= (infl_m < 8'(IBN)); end
 
             // ---- issue walker ----
             if (!run) ist <= I_STOP;
-            else if (restart) begin ist <= I_LINE; iy <= 0; lb_frame_start <= 1'b1; i_cnt <= 0; end
+            else if (restart) begin ist <= I_LINE; iy <= 0; lb_frame_start <= 1'b1; i_cnt <= 0; i_nz <= 1'b0; end
             else case (ist)
                 I_STOP:  ;                                     // left by restart (run rising)
                 I_LINE:  if (iy != mode_h) ist <= I_C1;        // adopt (pres_now) happens this cycle
@@ -186,12 +187,12 @@ module scan_reader #(
                     ist   <= I_PUSH;
                 end
                 I_PUSH: if (!lr_full) begin
-                    i_b <= l_s[29:5]; i_cnt <= l_nb;
+                    i_b <= l_s[29:5]; i_cnt <= l_nb; i_nz <= (l_nb != 8'd0);
                     if (l_nb != 8'd0) ist <= I_ISSUE;
                     else begin iy <= iy + 11'd1; ist <= I_LINE; end
                 end
                 I_ISSUE: if (iss) begin
-                    i_b <= i_b + 25'd1; i_cnt <= i_cnt - 8'd1;
+                    i_b <= i_b + 25'd1; i_cnt <= i_cnt - 8'd1; i_nz <= (i_cnt != 8'd1);
                     if (i_cnt == 8'd1) begin iy <= iy + 11'd1; ist <= I_LINE; end
                 end
                 default: ist <= I_STOP;

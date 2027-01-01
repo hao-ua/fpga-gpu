@@ -9,7 +9,9 @@
 module vtx_setup2 #(
     parameter int EXP_W = 7,
     parameter int MAN_W = 16,
-    parameter int FIFO_DEPTH = 32               // >= the in_valid -> out_valid latency (~30 at II = 1); a power of 2
+    parameter int FIFO_DEPTH = 32,              // >= the in_valid -> out_valid latency (~30 at II = 1); a power of 2
+    parameter bit ADD3 = 1'b1                   // the three multiply-adds' adders in 3 stages instead of 5 (float_addsub
+                                                // TWO_PATH, a DSP48 each): two cycles less from a vertex to its window position
 )(
     input  wire                 clk, rst,
     input  wire                 in_valid,
@@ -51,9 +53,9 @@ module vtx_setup2 #(
     float_mul #(EXP_W, MAN_W) mx (.clk, .rst, .in_valid(rv), .a(xyz_head[0*W +: W]), .b(iw), .in_ready(), .out_valid(mvx), .result(ndcx));
     float_mul #(EXP_W, MAN_W) my (.clk, .rst, .in_valid(rv), .a(xyz_head[1*W +: W]), .b(iw), .in_ready(), .out_valid(mvy), .result(ndcy));
     float_mul #(EXP_W, MAN_W) mz (.clk, .rst, .in_valid(rv), .a(xyz_head[2*W +: W]), .b(iw), .in_ready(), .out_valid(mvz), .result(ndcz));
-    float_madd #(EXP_W, MAN_W) ax (.clk, .rst, .in_valid(mvx), .sub(1'b0), .a(ndcx), .b(sxs), .c(sxo), .out_valid(avx), .result(sxf), .prod_o());
-    float_madd #(EXP_W, MAN_W) ay (.clk, .rst, .in_valid(mvy), .sub(1'b0), .a(ndcy), .b(sys), .c(syo), .out_valid(avy), .result(syf), .prod_o());
-    float_madd #(EXP_W, MAN_W) az (.clk, .rst, .in_valid(mvz), .sub(1'b0), .a(ndcz), .b(zs), .c(zo), .out_valid(avz), .result(zwf), .prod_o());
+    float_madd #(.EXP_W(EXP_W), .MAN_W(MAN_W), .ADD_TP(ADD3)) ax (.clk, .rst, .in_valid(mvx), .sub(1'b0), .a(ndcx), .b(sxs), .c(sxo), .out_valid(avx), .result(sxf), .prod_o());
+    float_madd #(.EXP_W(EXP_W), .MAN_W(MAN_W), .ADD_TP(ADD3)) ay (.clk, .rst, .in_valid(mvy), .sub(1'b0), .a(ndcy), .b(sys), .c(syo), .out_valid(avy), .result(syf), .prod_o());
+    float_madd #(.EXP_W(EXP_W), .MAN_W(MAN_W), .ADD_TP(ADD3)) az (.clk, .rst, .in_valid(mvz), .sub(1'b0), .a(ndcz), .b(zs), .c(zo), .out_valid(avz), .result(zwf), .prod_o());
     float_round #(EXP_W, MAN_W) rx (.clk, .rst, .in_valid(avx), .mode(2'd3), .x(sxf), .out_valid(rox), .result(rxf));
     float_round #(EXP_W, MAN_W) ry (.clk, .rst, .in_valid(avy), .mode(2'd3), .x(syf), .out_valid(roy), .result(ryf));
     float_cvt_f2i #(.EXP_W(EXP_W), .MAN_W(MAN_W), .OW(18)) fx (.clk, .rst, .in_valid(rox), .fval(rxf), .out_valid(fvx), .ival(ix));

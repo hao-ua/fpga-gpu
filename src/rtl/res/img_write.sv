@@ -83,13 +83,29 @@ module img_write (
     // ---------------- stage 0: byte unpacker ----------------
     reg  [63:0] bb;                             // byte buffer, byte 0 = next
     reg  [3:0]  bn;                             // bytes held
-    wire        s0_emit_ok = (is == I_RUN) && px_in != 0 && bn >= {1'b0, tbpp};
+    // What the unpacker decides on, in registers that follow the counts they are functions of: the payload's ready
+    // is two gates behind registers (it heads the paths through the command processor's word take).
+    //   px_nz, wd_nz : pixels / payload words remain
+    //   em_r         : a pixel can leave (pixels remain and its bytes are held)
+    //   rdy0, rdy1   : a word can be taken while no pixel / a pixel leaves (words remain and the bytes then held
+    //                  leave room for the word's four)
+    reg         px_nz, wd_nz, em_r, rdy0, rdy1;
+    wire [3:0]  tb4 = {1'b0, tbpp};
     wire        go;                             // the pipeline may advance (room for a burst)
-    wire        s0_emit = s0_emit_ok && go;
-    wire [3:0]  bn_after = bn - (s0_emit ? {1'b0, tbpp} : 4'd0);
-    assign d_ready = (is == I_RUN) && words_in != 0 && bn_after <= 4'd4;
+    wire        s0_emit = (is == I_RUN) && em_r && go;
+    wire [3:0]  bn_after = bn - (s0_emit ? tb4 : 4'd0);
+    assign d_ready = (is == I_RUN) && (s0_emit ? rdy1 : rdy0);
     wire        take = d_valid && d_ready;
     wire [63:0] bb_shift = s0_emit ? (bb >> (8 * tbpp)) : bb;
+    // the next values in a run cycle: both outcomes of the word's take, selected by it last (its valid arrives late)
+    wire [3:0]  bn_t    = bn_after + 4'd4;
+    wire [3:0]  bn_n    = take ? bn_t : bn_after;
+    wire        px_nz_n = s0_emit ? (px_in != 24'd1) : px_nz;
+    wire        wd_nz_t = (words_in != 22'd1);
+    wire        wd_nz_n = take ? wd_nz_t : wd_nz;
+    wire        em_n    = px_nz_n && (take ? (bn_t >= tb4) : (bn_after >= tb4));
+    wire        rdy0_n  = take ? (wd_nz_t && (bn_t <= 4'd4)) : (wd_nz && (bn_after <= 4'd4));
+    wire        rdy1_n  = take ? (wd_nz_t && ((bn_t - tb4) <= 4'd4)) : (wd_nz && ((bn_after - tb4) <= 4'd4));
 
     // ---------------- stage 1: decode + encode ----------------
     reg         p1_v, p1_last;
@@ -130,12 +146,16 @@ module img_write (
     wire         bf_v; wire [312:0] bf_d; wire [5:0] bf_cnt; wire bf_pop;
     sfifo #(.W(313), .AW(4), .RAM_STYLE("block")) u_bf (.clk(clk), .rst(rst), .wen(bf_wen), .wdata(bf_wd),      // block RAM (210 LUT as LUTRAM; same cycles)
         .full(), .count(bf_cnt), .ren(bf_pop), .rdata(bf_d), .rvalid(bf_v));
-    assign go = (bf_cnt < 6'd13);               // up to 2 pushes in flight behind the check
+    // a register: the payload's ready follows it, through the command processor's word take. Up to 3 pushes (one a cycle)
+    // are in flight behind the count it was formed from: at most 15 of the 16 places
+    reg          go_r = 1'b0;
+    always @(posedge clk) go_r <= !rst && (bf_cnt < 6'd13);
+    assign go = go_r;
 
     // issue: data beat first, then its command (as xfer_lin), address latched from the popped entry
-    reg  [31:0] wr_dat, wr_cmd, n_push;
+    reg         cmd_due;                        // a data beat was accepted, its command not yet
     reg  [24:0] cmd_bi;
-    wire        data_turn = (wr_dat == wr_cmd);
+    wire        data_turn = !cmd_due;
     assign w_wren = bf_v && data_turn;
     assign w_wend = w_wren;
     assign w_data = bf_d[255:0];
@@ -162,10 +182,11 @@ module img_write (
         bf_wen <= 1'b0;
         if (rst) begin
             is <= I_IDLE; p1_v <= 1'b0; q_v <= 1'b0; p2_v <= 1'b0; bur_have <= 1'b0; bn <= 0; px_in <= 0; words_in <= 0;
-            wr_dat <= 0; wr_cmd <= 0; n_push <= 0; c_pixels <= 0;
+            px_nz <= 1'b0; wd_nz <= 1'b0; em_r <= 1'b0; rdy0 <= 1'b0; rdy1 <= 1'b0;
+            cmd_due <= 1'b0; c_pixels <= 0;
         end else begin
-            if (bf_pop) begin wr_dat <= wr_dat + 1; cmd_bi <= bf_d[312:288]; end
-            if (w_en && w_rdy) wr_cmd <= wr_cmd + 1;
+            if (bf_pop) begin cmd_due <= 1'b1; cmd_bi <= bf_d[312:288]; end      // (never in the cycle of a command)
+            if (w_en && w_rdy) cmd_due <= 1'b0;
             case (is)
                 I_IDLE: if (cmd_valid) begin : start
                     reg [1:0] cbl; reg [23:0] ctb;
@@ -178,13 +199,16 @@ module img_write (
                     tbpp <= ctb[2:0];
                     px_in <= cmd_npix;
                     begin : nbytes                      // npix x {1, 2, 3, 4} bytes as shifts / an add, not a DSP multiply
-                        reg [23:0] npb;                 // (timing: the DSP's 5.4 ns of logic would head a failing path)
+                        reg [23:0] npb;                 // (a shorter path than the DSP's)
+                        reg [21:0] nwd;
                         npb = (ctb == 24'd1) ? cmd_npix : (ctb == 24'd2) ? {cmd_npix[22:0], 1'b0} :
                               (ctb == 24'd3) ? ({cmd_npix[22:0], 1'b0} + cmd_npix) : {cmd_npix[21:0], 2'b00};
-                        words_in <= (npb + 24'd3) >> 2;
+                        nwd = 22'((npb + 24'd3) >> 2);
+                        words_in <= nwd;
+                        // no byte is held yet (a pixel has 1 to 4): no pixel can leave, a word can be taken
+                        px_nz <= (cmd_npix != 0); wd_nz <= (nwd != 0); em_r <= 1'b0; rdy0 <= (nwd != 0); rdy1 <= 1'b0;
                     end
                     bb <= 0; bn <= 0; bur_have <= 1'b0; bur_be <= 0; bur_d <= '0;
-                    wr_dat <= 0; wr_cmd <= 0; n_push <= 0;
                     is <= I_RUN;
                 end
                 I_RUN: begin
@@ -193,7 +217,8 @@ module img_write (
                         bb <= bb_shift | ({32'h0, d_data} << (8 * bn_after));
                         words_in <= words_in - 1'b1;
                     end else bb <= bb_shift;
-                    bn <= bn_after + (take ? 4'd4 : 4'd0);
+                    bn <= bn_n;
+                    px_nz <= px_nz_n; wd_nz <= wd_nz_n; em_r <= em_n; rdy0 <= rdy0_n; rdy1 <= rdy1_n;
                     if (go) begin
                         p1_v <= s0_emit;
                         if (s0_emit) begin
@@ -219,11 +244,11 @@ module img_write (
                             bur_i <= p2_bi;
                             if (p2_new) begin
                                 // push the open burst; this pixel opens the next one (pushed in I_DRAIN if last)
-                                bf_wen <= 1'b1; bf_wd <= {bur_i, ~bur_be, bur_d}; n_push <= n_push + 1;
+                                bf_wen <= 1'b1; bf_wd <= {bur_i, ~bur_be, bur_d};
                                 bur_d <= p2_dv; bur_be <= p2_be; bur_have <= 1'b1;
                                 if (p2_last) is <= I_DRAIN;
                             end else if (p2_last) begin
-                                bf_wen <= 1'b1; bf_wd <= {p2_bi, ~mrg_be, mrg_d}; n_push <= n_push + 1;
+                                bf_wen <= 1'b1; bf_wd <= {p2_bi, ~mrg_be, mrg_d};
                                 bur_have <= 1'b0; bur_be <= 0;
                                 is <= I_DRAIN;
                             end else begin
@@ -235,14 +260,26 @@ module img_write (
                 I_DRAIN: begin
                     // a pending final burst (the last pixel opened a new one), then wait for the arbiter
                     if (bur_have && !bf_wen && go) begin
-                        bf_wen <= 1'b1; bf_wd <= {bur_i, ~bur_be, bur_d}; n_push <= n_push + 1; bur_have <= 1'b0;
+                        bf_wen <= 1'b1; bf_wd <= {bur_i, ~bur_be, bur_d}; bur_have <= 1'b0;
                     end
                     p1_v <= 1'b0; q_v <= 1'b0; p2_v <= 1'b0;
-                    if (!bur_have && !bf_wen && !bf_v && wr_dat == n_push && wr_cmd == n_push) is <= I_IDLE;
+                    if (!bur_have && !bf_wen && bf_cnt == 6'd0 && !cmd_due) is <= I_IDLE;
                 end
                 default: is <= I_IDLE;
             endcase
         end
     end
+    // synthesis translate_off
+    // the unpacker's registered decisions are the functions of the counts they stand for, in every run cycle
+    always @(posedge clk)
+        if (!rst && is == I_RUN) begin
+            if (px_nz !== (px_in != 0) || wd_nz !== (words_in != 0))
+                $error("img_write: px_nz %b, wd_nz %b with px_in %0d, words_in %0d", px_nz, wd_nz, px_in, words_in);
+            if (em_r !== ((px_in != 0) && (bn >= tb4)))
+                $error("img_write: em_r %b with px_in %0d, bn %0d, tbpp %0d", em_r, px_in, bn, tbpp);
+            if (rdy0 !== ((words_in != 0) && (bn <= 4'd4)) || rdy1 !== ((words_in != 0) && ((bn - tb4) <= 4'd4)))
+                $error("img_write: rdy0 %b, rdy1 %b with words_in %0d, bn %0d, tbpp %0d", rdy0, rdy1, words_in, bn, tbpp);
+        end
+    // synthesis translate_on
 endmodule
 `default_nettype wire

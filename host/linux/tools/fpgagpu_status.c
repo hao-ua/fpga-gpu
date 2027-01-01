@@ -87,7 +87,10 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	printf("GET_STATUS: %u words, reply #%llu\n", st.count, (unsigned long long)st.serial);
-	if (st.count > 42)
+	if (st.count > 72 && (words[3] >> 29 & 1))
+		printf("  one-chip build %u, uptime %.1f s, heap 0x%08x - 0x%08x\n", words[1], words[2] / 1000.0, words[71],
+		       words[72]);
+	else if (st.count > 42)
 		printf("  build %u, uptime %.1f s, link %s, B %s\n", words[1], words[2] / 1000.0,
 		       (words[42] >> 2) & 1 ? "trained" : "NOT trained", words[42] & 1 ? "alive" : "NOT alive");
 	for (i = 0; all && i < st.count; i++)

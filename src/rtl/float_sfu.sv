@@ -17,6 +17,8 @@ module float_sfu #(
                                                   //    (the vertex core's SFU_SPLIT1B); the setup / clip units keep 0
     parameter bit SPLIT6 = 1'b0,                  // 1: the round add in its own stage (latency 11) — the fragment core;
                                                   //    the vertex core passes SFU_SPLIT6
+    parameter bit EXT_TAB = 1'b0,                 // 1: the function tables are outside, shared by two units (sfu_tab2): the
+                                                  //    unit gives their addresses on tab_a and takes the words on tab_q
     parameter     RCP_MEM="", RSQRT_MEM="", LOG2_MEM="", EXP2_MEM=""
 )(
     input  wire                 clk,
@@ -32,24 +34,18 @@ module float_sfu #(
     output wire                 u_valid,
     output wire                 u_sign, u_zero, u_inf, u_nan,
     output wire [EXP_W-1:0]     u_exp,
-    output wire [MAN_W-1:0]     u_man
+    output wire [MAN_W-1:0]     u_man,
+    // the function tables' port (EXT_TAB): the addresses {(EXP2 index + 1) >> 1, EXP2 index, LOG2 index, RSQRT, RCP},
+    // combinational from the S0 registers; the words of a cycle's addresses {EXP2 at index + 1, at index, LOG2 at
+    // index + 1, at index, RSQRT seed, RCP seed} in the cycle after
+    output wire [3*KLOG-1+2*K-1:0]     tab_a,
+    input  wire [4*24+2*(MAN_W+2)-1:0] tab_q = '0
 );
     localparam int W=1+EXP_W+MAN_W, SIG=MAN_W+1, BIAS=(1<<(EXP_W-1))-1,
                    INF_E=(1<<EXP_W)-1, SW=MAN_W+2, LFW=24, FW=MAN_W+10, FRAC=MAN_W+8;
     localparam int PW=2*FW+6;
     localparam [W-1:0] QNAN={1'b0,{EXP_W{1'b1}},1'b1,{(MAN_W-1){1'b0}}};
     localparam int EXW = EXP_W+4;                 // signed exponent working width
-
-    (* rom_style="block" *) reg [SW-1:0]  rcp_seed   [0:(1<<K)-1];
-    (* rom_style="block" *) reg [SW-1:0]  rsqrt_seed [0:(1<<K)-1];
-    (* rom_style="block" *) reg [LFW-1:0] log2_lut   [0:(1<<KLOG)];
-    (* rom_style="block" *) reg [LFW-1:0] exp2_lut   [0:(1<<KLOG)];
-    initial begin
-        if(RCP_MEM!="")  $readmemh(RCP_MEM,rcp_seed);
-        if(RSQRT_MEM!="")$readmemh(RSQRT_MEM,rsqrt_seed);
-        if(LOG2_MEM!="") $readmemh(LOG2_MEM,log2_lut);
-        if(EXP2_MEM!="") $readmemh(EXP2_MEM,exp2_lut);
-    end
 
     // ===== S0: input register =====
     reg v0; reg [2:0] op0; reg [W-1:0] x0;
@@ -84,9 +80,9 @@ module float_sfu #(
     // ROM->BRAM: register the RAW seed reads (clean `rd <= rom[addr]` = a BRAM output register),
     // then apply the CONSTANT zero-pad + left-shift COMBINATIONALLY (wire-only), so the seed ROMs map to block
     // RAM instead of a fabric LUT-mux tree (an inline pad/shift in the read defeats rom_style="block").
-    reg  [SW-1:0]  rcp_rd, rsqrt_rd;              // (r_Yr0 / rs_Ys0, the padded seeds, are formed after the optional S1b stage)
-    reg [LFW-1:0] l_la,l_lb; reg [MAN_W-KLOG-1:0] l_lo;
-    reg signed [EXW-1:0] x_ipart; reg [LFW-1:0] e_ea,e_eb; reg [FRAC-KLOG-1:0] e_lo;
+    wire [SW-1:0]  rcp_rd, rsqrt_rd;              // (r_Yr0 / rs_Ys0, the padded seeds, are formed after the optional S1b stage)
+    wire [LFW-1:0] l_la,l_lb; reg [MAN_W-KLOG-1:0] l_lo;
+    reg signed [EXW-1:0] x_ipart; wire [LFW-1:0] e_ea,e_eb; reg [FRAC-KLOG-1:0] e_lo;
     // exp2 float->fixed (combinational here)
     wire signed [EXW-1:0] esh=$signed(e)-MAN_W+FRAC;
     wire [SIG+FRAC+EXP_W:0] xext={{(FRAC+EXP_W){1'b0}},sig};
@@ -105,21 +101,44 @@ module float_sfu #(
         nr1<=n_near; nU1<=n_U;
         v1<=v0; op1<=op0; s1<=s_x; z1<=x_zero; i1<=(op0==3'd3) ? x_ebig : x_inf; n1<=x_nan; ng1<=x_neg;
         e1<=e; er1<=$signed(e)>>>1;
-        rcp_rd  <= rcp_seed[mf[MAN_W-1-:K]];                          // raw registered ROM read -> BRAM
         r_Mr <={{(FW+2-SIG){1'b0}},sig}<<(FW-MAN_W);
-        rsqrt_rd<= rsqrt_seed[{elsb,mf[MAN_W-1-:(K-1)]}];             // raw registered ROM read -> BRAM
         rs_base<= elsb ? ({{(FW+3-SIG){1'b0}},sig}<<(FW-MAN_W+1))
                        : ({{(FW+3-SIG){1'b0}},sig}<<(FW-MAN_W));
-        l_la<=log2_lut[mf[MAN_W-1-:KLOG]]; l_lb<=log2_lut[mf[MAN_W-1-:KLOG]+1];
         l_lo<=mf[MAN_W-KLOG-1:0];
         x_ipart<=xfix>>>FRAC;
-        e_ea<=exp2_lut[fpart[FRAC-1-:KLOG]]; e_eb<=exp2_lut[fpart[FRAC-1-:KLOG]+1];
         e_lo<=fpart[FRAC-KLOG-1:0];
     end
+    // the function tables: the unit's own, or a shared set's port (EXT_TAB)
+    // (EXP2 index + 1) >> 1 = the top KLOG - 1 bits of fpart + one table step, with fpart's negation (the inversion and
+    // its + 1, the added bit below) in the same carry chain: an increment behind fpart would be a second chain in a row
+    wire [FRAC:0] fnext = {xfix_u[FRAC-1:0] ^ {FRAC{s_x}}, s_x} + {FRAC'(1) << (FRAC-KLOG), 1'b1};
+    assign tab_a = {fnext[FRAC-:(KLOG-1)], fpart[FRAC-1-:KLOG], mf[MAN_W-1-:KLOG], {elsb,mf[MAN_W-1-:(K-1)]}, mf[MAN_W-1-:K]};
+    generate if (EXT_TAB) begin : g_xtab
+        assign {e_eb, e_ea, l_lb, l_la, rsqrt_rd, rcp_rd} = tab_q;
+    end else begin : g_tab
+        (* rom_style="block" *) reg [SW-1:0]  rcp_seed   [0:(1<<K)-1];
+        (* rom_style="block" *) reg [SW-1:0]  rsqrt_seed [0:(1<<K)-1];
+        (* rom_style="block" *) reg [LFW-1:0] log2_lut   [0:(1<<KLOG)];
+        (* rom_style="block" *) reg [LFW-1:0] exp2_lut   [0:(1<<KLOG)];
+        initial begin
+            if(RCP_MEM!="")  $readmemh(RCP_MEM,rcp_seed);
+            if(RSQRT_MEM!="")$readmemh(RSQRT_MEM,rsqrt_seed);
+            if(LOG2_MEM!="") $readmemh(LOG2_MEM,log2_lut);
+            if(EXP2_MEM!="") $readmemh(EXP2_MEM,exp2_lut);
+        end
+        reg [SW-1:0] rcp_r, rsqrt_r; reg [LFW-1:0] la_r, lb_r, ea_r, eb_r;
+        always @(posedge clk) begin
+            rcp_r  <= rcp_seed[mf[MAN_W-1-:K]];                       // raw registered ROM reads -> BRAM
+            rsqrt_r<= rsqrt_seed[{elsb,mf[MAN_W-1-:(K-1)]}];
+            la_r<=log2_lut[mf[MAN_W-1-:KLOG]]; lb_r<=log2_lut[mf[MAN_W-1-:KLOG]+1];
+            ea_r<=exp2_lut[fpart[FRAC-1-:KLOG]]; eb_r<=exp2_lut[fpart[FRAC-1-:KLOG]+1];
+        end
+        assign rcp_rd=rcp_r; assign rsqrt_rd=rsqrt_r; assign l_la=la_r; assign l_lb=lb_r; assign e_ea=ea_r; assign e_eb=eb_r;
+    end endgenerate
 
     // ===== S1b (SPLIT1B only): every S1 output registered once more. Without it the rsqrt seed's block RAM read
-    //       (rsqrt_rd) feeds the S2 squaring — two cascaded DSP48s — directly: 5.5 ns of logic to the second DSP's
-    //       PCIN, too long at 120 MHz. Latency + 1; the cores are latency-transparent (out_valid), the setup /
+    //       (rsqrt_rd) feeds the S2 squaring — two cascaded DSP48s — directly, too much logic for one cycle at
+    //       120 MHz. Latency + 1; the cores are latency-transparent (out_valid), the setup /
     //       clip units keep SPLIT1B = 0 (their delay lines match latency 10). =====
     wire v1s; wire [2:0] op1s; wire s1s,z1s,i1s,n1s,ng1s; wire signed [EXW-1:0] e1s,er1s;
     wire [FW+1:0] r_Mrs; wire [FW+2:0] rs_bases; wire [SW-1:0] rcp_rds, rsqrt_rds;

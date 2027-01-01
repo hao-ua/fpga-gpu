@@ -28,7 +28,8 @@ foreach ($pair in @($Rename -split ',' | Where-Object { $_ -ne '' })) {
 }
 Set-Location $work
 
-$rtl = @(Get-ChildItem (Join-Path $root "src\rtl\*.sv") | Sort-Object Name | ForEach-Object { $_.FullName })
+# packages (*_pkg.sv) first: the modules that import them come after
+$rtl = @(Get-ChildItem (Join-Path $root "src\rtl\*.sv") | Sort-Object @{ Expression = { $_.Name -notlike '*_pkg.sv' } }, Name | ForEach-Object { $_.FullName })
 if ($Mutant -ne "") {
   $leaf = Split-Path $Mutant -Leaf
   $rtl = @($rtl | ForEach-Object { if ((Split-Path $_ -Leaf) -eq $leaf) { $Mutant } else { $_ } })
@@ -41,7 +42,12 @@ $defs = @($Defines -split ',' | Where-Object { $_ -ne '' } | ForEach-Object { "-
 if (-not $NoCompile) {
   $out = @(); $rc = 0
   if ($eth.Count -gt 0) { $out = @(& "$viv\xvlog.bat" @defs @eth 2>&1); $rc = $LASTEXITCODE }
-  $out += @(& "$viv\xvlog.bat" -sv @defs --include (Join-Path $root "sim") @rtl @ext $tbf 2>&1)
+  # the options and sources go through a command file: as arguments of the .bat they pass cmd.exe's 8 191-character
+  # command-line limit (cmd then fails without an ERROR line)
+  $argf = Join-Path $work "xvlog_args.f"
+  @(@("-sv") + $defs + @("--include", (Join-Path $root "sim")) + $rtl + $ext + $tbf) |
+    ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } } | Set-Content -Encoding ascii $argf
+  $out += @(& "$viv\xvlog.bat" -f $argf 2>&1)
   if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE }
   $err = $out | Select-String -Pattern "ERROR|error:"
   if ($err -or $rc -ne 0) { $err | ForEach-Object { $_.Line }; Write-Output "COMPILE_FAIL (exit $rc)"; exit 1 }

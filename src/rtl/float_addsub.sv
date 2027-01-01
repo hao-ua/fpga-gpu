@@ -2,11 +2,10 @@
 // op=0 -> a+b, op=1 -> a-b. Fully-pipelined (II=1). Verified vs tools/float_ref.py.
 //
 // LATENCY is WIDTH-SELECTED:
-//   FP16 (MAN_W<=10): 3 stages (align+add fused, normalize+round fused). The small
-//     10-bit mantissa keeps both fused paths short enough to close at 100 MHz, and
-//     the FS core (the hazard-stall bottleneck) is FP16 -> madd 6, dp4 9 (~17%).
-//   FP24 (MAN_W>=11): 5 stages (original) — its wider mantissa + the high-fanout
-//     interp dot4 don't close when fused (measured WNS -1.14), so FP24 stays 5.
+//   FP16 (MAN_W<=10): 3 stages (align+add fused, normalize+round fused): the small
+//     10-bit mantissa keeps both fused paths short.
+//   FP24 (MAN_W>=11): 5 stages: with its wider mantissa the fused paths are too long
+//     for one cycle.
 //   FP24 with TWO_PATH: 3 stages — order | align + add in one DSP48, beside it the near path's subtract and
 //     leading-zero count | normalise + round + pack, the far and the near path side by side.
 // All structures are BIT-IDENTICAL (same results, different register count).
@@ -204,6 +203,16 @@ module float_addsub #(
             else result<={sres1,exp_f[EXP_W-1:0],man_f};
         end
     end else begin : g5
+        // ---- with stage 0: the shift count and the far class for both orders, beside the magnitude compare (the
+        //      exponent subtract and its range compare are not in front of the align stage's shifter) ----
+        localparam int SHW = $clog2(WM+1);
+        wire [EXP_W:0] d_ab = {1'b0, e_a} - {1'b0, e_b}, d_ba = {1'b0, e_b} - {1'b0, e_a};
+        wire           f_ab = d_ab > (SIG+3), f_ba = d_ba > (SIG+3);
+        reg [SHW-1:0]  sh0; reg far0;
+        always @(posedge clk) begin
+            far0 <= a_ge ? f_ab : f_ba;
+            sh0  <= a_ge ? (f_ab ? SHW'(SIG+3) : d_ab[SHW-1:0]) : (f_ba ? SHW'(SIG+3) : d_ba[SHW-1:0]);
+        end
         // ---- FP24: Stage 1a = align (barrel shift) its own stage ----
         reg              v1a, sbig1a, same1a, nan1a, inf1a, infsign1a, bothzero1a;
         reg [EXP_W-1:0]  ebig1a;
@@ -217,13 +226,16 @@ module float_addsub #(
         if (DSP_ALIGN) begin : g_dsp
             // sssig0 * 2^(SIG+3-sh) = (small_m >> sh) with SIG fraction bits below it (sh = SIG+3 when far: the whole
             // significand is fraction)
-            wire [SIG+3:0] oh = (SIG+4)'(1) << ((SIG+3) - sh);
+            wire [SIG+3:0] oh = (SIG+4)'(1) << ((SIG+3) - sh0);
             (* use_dsp = "yes" *) reg [2*SIG+3:0] pal;
             always @(posedge clk) pal <= sssig0 * oh;
             assign smallin1a = pal[SIG +: WM] | {{(WM-1){1'b0}}, |pal[SIG-1:0]};
         end else begin : g_lut
+            wire [WM-1:0] small_s = small_m >> sh0;
+            wire          stick_s = far0 ? (|sssig0)
+                                         : (| (small_m & ((({{(WM-1){1'b0}},1'b1}) << sh0) - 1)));
             reg [WM-1:0] sr;
-            always @(posedge clk) sr <= small_in;
+            always @(posedge clk) sr <= small_s | {{(WM-1){1'b0}}, stick_s};
             assign smallin1a = sr;
         end
         // ---- Stage 1b = add ----

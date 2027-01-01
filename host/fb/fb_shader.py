@@ -33,7 +33,8 @@ TESTS = os.path.join(HERE, '..', '..', 'tests')
 # ---- resources (fb_cube's layout: A's host heap at 384 MB.., B's images at 0x3000_0000)
 H_VBO, H_IBO, H_VSPROG = 0x0021, 0x0022, 0x0023                 # board A buffers
 A_VBO, A_IBO, A_VSPROG = 0x1A00_0000, 0x1A40_0000, 0x1A50_0000
-H_FSPROG, B_FSPROG = 0x8021, 0x1000_0000                        # board B program buffer (bit 15), 64 KB
+H_FSPROG, B_FSPROG = 0x8021, 0x1B00_0000                        # board B program buffer (bit 15), 64 KB; the
+                                                                # address is inside the one-chip design's heap too
 H_IMG = (0xC030, 0xC031)
 B_IMG = (0x3000_0000, 0x3040_0000)                              # 4 MB each: up to 1280 x 800 x 4
 DRAW_ID = 1

@@ -1,13 +1,13 @@
 # run_game.ps1 - any game on the FPGA GPU, from a copy: the install stays as it is. run_game.cmd beside this file is what you start.
-#   run_game.cmd "C:\path\game.exe"                      play; the picture is on board B's HDMI monitor, the log is fpga_gpu.log in the copy
-#   run_game.cmd "C:\path\game.exe" -Info                only say what the game renders with: starts nothing, copies nothing, needs no boards
+#   run_game.cmd "C:\path\game.exe"                      play; the picture is on the board's HDMI monitor, the log is fpga_gpu.log in the copy
+#   run_game.cmd "C:\path\game.exe" -Info                only say what the game renders with: starts nothing, copies nothing, needs no board
 #   run_game.cmd "C:\path\game.exe" -Check               everything but starting the game
 #   run_game.cmd "C:\path\game.exe" -Root "C:\path"      copy from this folder: for a game that reads ..\data
 #   run_game.cmd "C:\path\game.exe" -Api d3d9            for a game that loads its renderer at run time: ddraw, opengl, gles, d3d8 or d3d9
 #   run_game.cmd "C:\path\game.exe" -GameArgs "-window"  passed on to the game
 #   -Name homm      the copy's folder under %LOCALAPPDATA%\gpu2, default the name of the .exe      -Recopy   copy again, the game has been updated
 #   -Dump           every 4th frame as a .bmp in the copy's frames folder      -Record   Direct3D: F12 saves the last 48 frames of draws in the copy's rec folder
-#   -NoKeep         every vertex is streamed: tells a fault of buffers kept on board A from any other
+#   -NoKeep         every vertex is streamed: tells a fault of buffers kept on the board from any other
 # A library is chosen from the import tables of the .exe and of the DLLs beside it that it imports, not from strings in the file: a name in a binary proves nothing (an .exe can hold the string "ddraw" and not render with it).
 # An empty log after the game exits means it never called our library: it ran on the PC's GPU, whatever it looked like.
 param(
@@ -16,7 +16,10 @@ param(
     [switch]$Info, [switch]$Check, [switch]$Recopy, [switch]$Dump, [switch]$Record, [switch]$NoKeep
 )
 $ErrorActionPreference = 'Stop'
-$Board = if ($env:GPU2_IP) { $env:GPU2_IP } else { '192.168.1.10' }   # GPU2_IP: an address or a host name
+# GPU2_IP: an address or a host name, else the address the one-chip board falls back to without a DHCP lease. The library reads the same
+# variable
+if (-not $env:GPU2_IP) { $env:GPU2_IP = '192.168.1.11' }
+$Board = $env:GPU2_IP
 
 # what we build, by the DLL a game imports
 $Ours = @{
@@ -162,7 +165,7 @@ $known = @('NFSHP2', 'Warlords_og', 'heroes4', 'openarena')
 $copies = Join-Path $env:LOCALAPPDATA 'gpu2'
 $busy = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $known -contains $_.ProcessName -or ($_.Path -and $_.Path.StartsWith($copies, [StringComparison]::OrdinalIgnoreCase)) })
 if ($busy.Count) { Stop-With "$($busy[0].ProcessName) is running and only one program can use the boards: close it first" }
-if (-not ((ping -n 1 -w 1000 $Board) -match 'TTL=')) { Stop-With "board A does not answer at $Board`: are the boards on?" }
+if (-not ((ping -n 1 -w 1000 $Board) -match 'TTL=')) { Stop-With "the board does not answer at $Board`: is it on?" }
 
 if (-not $Root) { $Root = $exeDir }
 $Root = (Resolve-Path -LiteralPath $Root).Path.TrimEnd('\')

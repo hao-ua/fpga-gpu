@@ -74,7 +74,12 @@ module tb_board_b3d;
         .app_wdf_end(bend), .app_rdy(brdy), .app_wdf_rdy(bwrdy), .app_rd_data(brd), .app_rd_data_valid(brv),
         .errors(mig_err), .n_wr(n_wr), .n_rd(n_rd));
     wire hdmi_clk_p, hdmi_clk_n; wire [2:0] hdmi_data_p, hdmi_data_n; wire [1:0] ledB; wire [24*32-1:0] bstat;
-    board_b_core #(.BUILD_ID(32'd79), .DEFAULT_MODE(5), .SIM_MODE4(1'b1), .IMG_SET(1), .DEBOUNCE(100),
+`ifdef TB_TMU2
+    localparam int TB_TNB = 2;                             // -Defines TB_TMU2: the texture unit with two back halves
+`else
+    localparam int TB_TNB = 1;
+`endif
+    board_b_core #(.BUILD_ID(32'd79), .DEFAULT_MODE(5), .SIM_MODE4(1'b1), .IMG_SET(1), .DEBOUNCE(100), .B3D_TMU_NB(TB_TNB),
                    .LONG_PRESS(5000), .LOCK_TIMEOUT(200_000), .MS_CYCLES(1000), .JTAG(1'b0),
                    .LINK_MHZ(100), .LINK_GUARD(3000), .LINK_MMCM_RST(20_000), .LINK_IDLE_TO(200_000), .LINK_TRAIN_WORDS(256),
                    .LINK_RETRY(20_000), .LINK_RELOCK(50_000), .LINK_RWIN(200_000), .LSTAT_CYCLES(10_000),

@@ -15,7 +15,7 @@
 #define A_IBO 0x1A400000u
 #define A_VSPROG 0x1A500000u
 #define H_FSPROG 0x8021
-#define B_FSPROG 0x10000000u
+#define B_FSPROG 0x1B000000u            /* inside board B's heap and inside a one-memory design's heap, clear of the vertex side's buffers above */
 #define DRAW_ID 1
 static const uint16_t H_IMG[2] = { 0xC030, 0xC031 };
 static const uint32_t B_IMG[2] = { 0x30000000u, 0x30400000u };

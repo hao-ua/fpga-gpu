@@ -1,4 +1,4 @@
-// mdio_mgr — RTL8211F management, clk_sys domain.
+// mdio_mgr — RTL8211F / RTL8211E management, clk_sys domain.
 //   1. PHY hardware reset (RST_MS low), then WAIT_MS before the first MDIO access.
 //   2. Init: the delay writes (page 0xd08: reg 0x11 = 0x0109 TXDLY on, reg 0x15 = 0x0011
 //      RXDLY off — or 0x0019 when `rxdly` is set), EEE not advertised (page 0xa5d: reg 0x10 = 0; our MAC
@@ -9,6 +9,13 @@
 //      page 0, reg 1 (BMSR). link_up / speed / duplex follow PHYSR (in-band RGMII status is not used).
 //   4. Between polls: one host request (page, reg, read or write) -> resp + resp_rdata.
 // `reinit` restarts from step 1 (used after changing rxdly / adv1000 / phyad).
+// PHY_E = 1, the RTL8211E: its registers differ from the F's in three places.
+//   * The clock delays are set by the chip's strap pins (TXDLY, RXDLY) and no register is written for them: `rxdly`
+//     has no effect.
+//   * EEE not advertised = MMD 7 register 0x3c = 0, reached through registers 13 / 14 (13 = 0x0007, 14 = 0x003c,
+//     13 = 0x4007, 14 = 0).
+//   * PHYSR = page 0 reg 0x11: speed bits 15:14 (the same code as `speed`), duplex bit 13, link bit 10.
+//   A host request's page: bit 15 clear = reg 31 = page; bit 15 set = an extension page (reg 31 = 7, reg 30 = page[7:0]).
 // MDIO frames (Clause 22): 32-bit preamble, ST=01, OP (01 write, 10 read), PHYAD, REGAD, TA, DATA.
 // The master changes MDIO on MDC falling edges; on reads it samples on MDC rising edges the bit the PHY
 // drove after the previous rising edge (IEEE 802.3 22.3.4).
@@ -18,7 +25,8 @@ module mdio_mgr #(
     parameter int MDC_HZ  = 2_500_000,
     parameter int RST_MS  = 20,
     parameter int WAIT_MS = 100,
-    parameter int POLL_US = 5000
+    parameter int POLL_US = 5000,
+    parameter bit PHY_E   = 1'b0               // 0: RTL8211F, 1: RTL8211E
 )(
     input  wire        clk, rst,
     input  wire [4:0]  phyad,
@@ -115,6 +123,29 @@ module mdio_mgr #(
             default: poll_op = {1'b0, 5'h01, 16'h0000};
         endcase
     endfunction
+    // the RTL8211E's tables
+    function automatic [21:0] init_op_e(input [3:0] s, input a1000);
+        case (s)
+            4'd0: init_op_e = {1'b1, 5'h1f, 16'h0000};
+            4'd1: init_op_e = {1'b1, 5'h0d, 16'h0007};
+            4'd2: init_op_e = {1'b1, 5'h0e, 16'h003c};
+            4'd3: init_op_e = {1'b1, 5'h0d, 16'h4007};
+            4'd4: init_op_e = {1'b1, 5'h0e, 16'h0000};
+            4'd5: init_op_e = {1'b1, 5'h04, 16'h0101};
+            4'd6: init_op_e = {1'b1, 5'h09, a1000 ? 16'h0200 : 16'h0000};
+            default: init_op_e = {1'b1, 5'h00, 16'h1340};
+        endcase
+    endfunction
+    function automatic [21:0] poll_op_e(input [3:0] s);
+        case (s)
+            4'd0: poll_op_e = {1'b1, 5'h1f, 16'h0000};
+            4'd1: poll_op_e = {1'b0, 5'h11, 16'h0000};
+            4'd2: poll_op_e = {1'b1, 5'h1f, 16'h0000};
+            default: poll_op_e = {1'b0, 5'h01, 16'h0000};
+        endcase
+    endfunction
+    localparam [3:0] INIT_N = PHY_E ? 4'd8 : 4'd10;     // init writes
+    wire        req_ext = PHY_E && req_page[15];        // the host request names an extension page
 
     reg [21:0] nop;
     always @(posedge clk) begin
@@ -131,9 +162,9 @@ module mdio_mgr #(
                 S_WAIT: if (cnt == WAIT_CYC - 1) begin cnt <= 0; step <= 0; st <= S_INIT; end
                         else cnt <= cnt + 1;
                 S_INIT: if (!busy && !op_go) begin
-                            if (step == 4'd10) begin init_done <= 1'b1; cnt <= 0; st <= S_IDLE; end
+                            if (step == INIT_N) begin init_done <= 1'b1; cnt <= 0; st <= S_IDLE; end
                             else begin
-                                nop = init_op(step, rxdly, adv1000);
+                                nop = PHY_E ? init_op_e(step, adv1000) : init_op(step, rxdly, adv1000);
                                 op_wr <= nop[21]; op_reg <= nop[20:16]; op_wd <= nop[15:0];
                                 op_go <= 1'b1; busy <= 1'b1; step <= step + 1'b1;
                             end
@@ -146,25 +177,36 @@ module mdio_mgr #(
                 S_POLL: if (!busy && !op_go) begin
                             if (step == 4'd2) begin
                                 physr <= op_rd;
-                                link_up <= op_rd[2] && (op_rd != 16'hFFFF);
-                                speed <= op_rd[5:4]; duplex <= op_rd[3];
+                                if (PHY_E) begin
+                                    link_up <= op_rd[10] && (op_rd != 16'hFFFF);
+                                    speed <= op_rd[15:14]; duplex <= op_rd[13];
+                                end else begin
+                                    link_up <= op_rd[2] && (op_rd != 16'hFFFF);
+                                    speed <= op_rd[5:4]; duplex <= op_rd[3];
+                                end
                             end
                             if (step == 4'd4) begin bmsr <= op_rd; polls <= polls + 1; st <= S_IDLE; end
                             else begin
-                                nop = poll_op(step);
+                                nop = PHY_E ? poll_op_e(step) : poll_op(step);
                                 op_wr <= nop[21]; op_reg <= nop[20:16]; op_wd <= nop[15:0];
                                 op_go <= 1'b1; busy <= 1'b1; step <= step + 1'b1;
                             end
                         end
+                // steps: 0 the page (reg 31), 1 the operation, 2 page 0, 3 the response; an extension page of the
+                // RTL8211E takes one write more, step 8 (reg 30) between steps 0 and 1
                 S_HOST: if (!busy && !op_go) begin
                             case (step)
-                                4'd0: begin op_wr <= 1'b1; op_reg <= 5'h1f; op_wd <= req_page; end
+                                4'd0: begin op_wr <= 1'b1; op_reg <= 5'h1f; op_wd <= req_ext ? 16'h0007 : req_page; end
+                                4'd8: begin op_wr <= 1'b1; op_reg <= 5'h1e; op_wd <= {8'h00, req_page[7:0]}; end
                                 4'd1: begin op_wr <= req_wr; op_reg <= req_reg; op_wd <= req_wdata; end
                                 default: begin op_wr <= 1'b1; op_reg <= 5'h1f; op_wd <= 16'h0000; end
                             endcase
                             if (step == 4'd2) resp_rdata <= req_wr ? req_wdata : op_rd;
                             if (step == 4'd3) begin resp <= 1'b1; st <= S_IDLE; end
-                            else begin op_go <= 1'b1; busy <= 1'b1; step <= step + 1'b1; end
+                            else begin
+                                op_go <= 1'b1; busy <= 1'b1;
+                                step <= (step == 4'd0 && req_ext) ? 4'd8 : (step == 4'd8) ? 4'd1 : step + 1'b1;
+                            end
                         end
                 default: st <= S_RST;
             endcase

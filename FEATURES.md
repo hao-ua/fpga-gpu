@@ -1,11 +1,15 @@
 # Features
 
-What the hardware does, what each Windows library offers on top of it, and what is refused. The libraries implement
-only what the hardware can do exactly, or what the PC can do exactly beside it; they never fake a feature.
+What the one-chip Kintex-7 GPU does in hardware, what each Windows library offers on top of it, and what is refused. The
+libraries implement only what the hardware can do exactly, or what the PC can do exactly beside it; they never fake a
+feature.
+
+The chip has two sides. The **geometry side** runs the vertex shaders, clips, sets up, bins and rasterizes; the **pixel
+side** runs the fragment shaders, textures, blends and shows the picture.
 
 ## 1. Hardware
 
-### Geometry (board A)
+### Geometry
 - **Primitives:** triangles, strips and fans; points (size up to 64 pixels); lines, line strips and line loops (width
   up to 64). Index counts are 32-bit.
 - **Attribute formats:** byte, unsigned byte, short, unsigned short, fixed, float and FP24, normalised or not.
@@ -17,17 +21,18 @@ only what the hardware can do exactly, or what the PC can do exactly beside it; 
   - viewports smaller than the target are cut through the scissor;
   - each draw is bounded by its scissor rectangle.
 - **Culling:** back, front or both, with either winding; degenerate triangles are dropped.
-- **Coarse depth:** quads that board B's depth test would drop are not sent. A keeps a
-  conservative depth bound per 4×2 block of each band from the draws' flags (a promise about each draw's depth state, sent
-  by the libraries); the image is unchanged. A triangle's setup goes to B only in a band where it sends a quad.
-- **Band skipping:** bands with nothing to draw that the pass's clear does not reach are neither loaded nor written, so a
-  pass that redraws a small part of a kept target costs only the bands it touches.
+- **Coarse depth:** quads that the depth test would drop are not sent to the pixel side. The geometry side keeps a
+  conservative depth bound per 4×2 block of each band from the draws' flags (a promise about each draw's depth state,
+  sent by the libraries); the image is unchanged. A triangle's setup goes to the pixel side only in a band where it
+  sends a quad.
+- **Band skipping:** bands with nothing to draw that the pass's clear does not reach are neither loaded nor written, so
+  a pass that redraws a small part of a kept target costs only the bands it touches.
 
-### Fragments, depth and stencil (board B)
+### Fragments, depth and stencil
 - **Depth and stencil:**
   - Depth is a D24S8 word, or a 16-bit depth mode without stencil.
   - 8 compare functions, depth write mask, polygon offset.
-  - Early depth rejection on B.
+  - Early depth rejection in front of the fragment core.
   - Depth and stencil persist across passes (bands are loaded and flushed).
   - Stencil is 8-bit and two-sided, with reference, value mask, write mask and all ES 2.0 operations.
 - **Blending:**
@@ -43,7 +48,7 @@ only what the hardware can do exactly, or what the PC can do exactly beside it; 
   - up to 1280 pixels wide;
   - the row pitch is a multiple of 32 bytes.
 
-### Textures (board B, `tmu24`)
+### Textures (`tmu24`)
 - **Formats:** RGBA8, RGBA4444, RGBA5551 and RGB565, decoded exactly.
   - L, A, LA and RGB are expanded by the libraries.
   - DXT1/3/5 and ETC1 are decoded on the PC.
@@ -64,33 +69,34 @@ only what the hardware can do exactly, or what the PC can do exactly beside it; 
   - float: ADD SUB MUL MAD MIN MAX SET SETP MOV MOVI SEL, DP3 / DP4;
   - integer: IADD ISUB ISLT ISGE ISEQ ISNE IMUL IDIV IMOD UDIV UMOD;
   - conversions FTOI / ITOF / FTOU / UTOF, and rounding TRUNC FLR CEIL RNDE;
-  - quarter-rate RCP RSQRT LOG2 EXP2 SIN COS, plus SQRT, RCPM and RSQM. A CLAMP unit is built but switched off.
+  - quarter-rate RCP RSQRT LOG2 EXP2 SIN COS, plus SQRT, RCPM and RSQM in the fragment core. A CLAMP unit is built but
+    switched off.
 - **Control flow:** IF / ELSE / ENDIF, LOOP / ENDL / BREAK / CONT and BRA, per lane. A stack overflow stops the warp
   and sets an error flag.
-- **Fragment core (board B):**
+- **Fragment core:**
   - 8 warps of 16 lanes (4 quads), 32 vec4 registers, 64 uniforms, 4096 instructions;
   - an IF stack of 8 and a loop stack of 4;
   - 8 varyings and 8 samplers per draw, up to 8 texture lookups in flight;
   - TEX with implicit LOD, bias or explicit LOD; coarse DDX / DDY; DISCARD; depth write;
   - gl_FragCoord, gl_FrontFacing, gl_PointCoord.
-- **Vertex core (board A):**
-  - 4 warps of 16 vertices, 16 attributes, 256 uniforms with run-time indexing;
-  - outputs gl_Position, gl_PointSize and 16 varyings (B takes 8);
+- **Vertex core:**
+  - 4 warps of 8 vertices (the lane count is a build setting), 16 attributes, 256 uniforms with run-time indexing;
+  - outputs gl_Position, gl_PointSize and 16 varyings (the pixel side takes 8);
   - no texture, derivative or discard instructions, so no vertex textures.
 
-### Host link (board A)
+### Host link
 - **Ethernet:** RGMII at 1000 or 100 Mbit/s, full duplex, MTU 1500. ARP, ICMP echo, and UDP to port 5000 with Go-Back-N
   retransmission.
 - **IPv4 address by DHCP (RFC 2131):**
-  - A DISCOVER on every link-up, under the host name `fpga-gpu`.
+  - A DISCOVER on every link-up, under the host name `fpga-gpu-k7`.
   - ARP probes before a leased address is used (RFC 5227); a conflict sends a DECLINE.
   - Renewal at T1, rebinding at T2; a NAK or the lease's end drops the address.
-  - With no lease 10 s after the link comes up: 192.168.1.10, the fixed address of earlier builds. DHCP goes on in the
-    background, and a later lease replaces it.
+  - With no lease 10 s after the link comes up: 192.168.1.11. DHCP goes on in the background, and a later lease replaces
+    it.
 - **STATUS** reports the address in use, whether it is a lease, and the DHCP state (word 75, flags bits 21–26).
 - No mDNS: the host reaches the board by its address, or by a router's DNS name for its DHCP host name (`GPU2_IP`).
 
-### 2D and display (board B)
+### 2D and display
 - **Image operations:** READ, FILL and COPY_IMAGE.
   - They convert between RGBA8 and RGB565 and copy 8-bit palette images.
   - COPY_IMAGE also swizzles channels, sets alpha to 255, repeats a tile over a rectangle and takes a list of rectangles
@@ -131,7 +137,7 @@ All five are user-mode drop-in DLLs on one core library (`host/win/core`).
 - **Extensions:**
   - framebuffer object, blit and packed depth-stencil;
   - texture border clamp, S3TC (decoded on the PC), depth textures and shadow compare;
-  - EXT_texture3D (sampled in shader code, since today's board B has no 3D textures);
+  - EXT_texture3D (sampled in shader code, since the texture unit has no 3D textures);
   - non-power-of-two textures, shader texture LOD;
   - pixel buffer objects, point sprites.
 - **Refused:** GL 2.1 and GLSL 1.20, sRGB, occlusion queries, MSAA, multiple render targets, anisotropy, float or
@@ -146,21 +152,17 @@ All five are user-mode drop-in DLLs on one core library (`host/win/core`).
   units, textures up to 2048, renderbuffers up to 1280.
 - **Extensions:**
   - OES: rgb8_rgba8, depth24, packed_depth_stencil, element_index_uint, texture_npot, standard_derivatives,
-    fragment_precision_high, vertex_array_object, mapbuffer, depth_texture, fbo_render_mipmap, texture_3D only when
-    board B has 3D (not today);
+    fragment_precision_high, vertex_array_object, mapbuffer, depth_texture, fbo_render_mipmap;
   - EXT: shader_texture_lod, frag_depth, discard_framebuffer, blend_minmax, BGRA8888 (textures and renderbuffers) /
     read_format_bgra, texture_storage, robustness;
   - compressed formats DXT1/3/5 and ETC1 (decoded to RGBA8 on the PC);
   - ANGLE instanced arrays, framebuffer blit and translated shader source;
   - NV_fence, get_program_binary.
-- **Refused:** OpenGL ES 3.0, which needs 32-bit float and integer, MRT and MSAA. `#version 300 es` is rejected.
-- **dEQP-GLES2** (info, capability, functional, accuracy: 17 775 cases; A 166 / B 162):
-  - 17 190 pass, 579 not supported, 3 quality and 1 compatibility warnings;
-  - 2 fail: `texture2DLod` / `textureCubeLod` in a fragment shader compile, which the cases expect refused (Known open
-    issues).
-
-  Points are kept to the viewport (board A clips them by near and far only), and `eglSwapBuffers` on a pbuffer changes
-  nothing.
+- **Refused:** OpenGL ES 3.0, which needs 32-bit float and integer, MRT and MSAA (`#version 300 es` is rejected), and 3D
+  textures.
+- **Edge behaviour:** points are kept to the viewport (the hardware clips them by near and far only), and
+  `eglSwapBuffers` on a pbuffer changes nothing.
+- **Conformance:** dEQP-GLES2 has not been run on this design.
 
 ### `d3d9.dll` — Direct3D 9, shader model 2.0 with the 2_x extras (x86, x64)
 - **Shaders:**
@@ -182,7 +184,7 @@ All five are user-mode drop-in DLLs on one core library (`host/win/core`).
   - sRGB texture reads and sRGB writes are done in generated shader code for 8-bit formats (unlike the GL libraries).
 - **Shader model 3.0 is out of reach:** 64 fragment constants against 224 required, 8 varyings against 10, FP24 floats,
   8 samplers against 16.
-- **Refused (the caps say so):** volume textures (today's board B has none), MSAA, occlusion queries, vertex textures,
+- **Refused (the caps say so):** volume textures (the hardware has none), MSAA, occlusion queries, vertex textures,
   N-patches and RT patches.
 - **Depth:** kept reversed inside (far at 0), for far-distance precision. `GPU2_REVZ`
   overrides.
@@ -205,77 +207,53 @@ All five are user-mode drop-in DLLs on one core library (`host/win/core`).
 - Samplers in uniform structs take texture units of their own.
 - Hardware loops are used.
 - What the fragment core does is there even where GLSL ES 1.00 asks for more:
-  - the derivatives, the `*LodEXT` / `*GradEXT` reads, `gl_FragDepthEXT` and `sampler3D` compile without their
-    `#extension` lines;
+  - the derivatives, the `*LodEXT` / `*GradEXT` reads and `gl_FragDepthEXT` compile without their `#extension` lines;
   - `texture2DLod` / `textureCubeLod` compile in fragment shaders.
-- Program size: a vertex program may have up to 4 096 instructions, a fragment program 4 095 (board B's draw state
-  gives the length in 12 bits). A longer one does not compile.
+- Program size: a vertex program may have up to 4 096 instructions, a fragment program 4 095 (the draw state gives the
+  length in 12 bits). A longer one does not compile.
 - Running out of registers, a program is compiled again, each step costing more instructions:
   - without the loop-invariant hoist;
   - then with the vectors of known components built a lane at a time;
   - then with every constant loaded where it is used.
 - Uninitialised variables start at 0.
-- It emits SQRT / RCPM / RSQM only on a board B that reports them.
-- A core built without the integer divider or without SIN / COS reports it in STATUS (flags bits 30 / 31; both boards'
-  cores have the units). The compiler then replaces the ops:
+- It emits SQRT / RCPM / RSQM only when STATUS reports that the fragment core has them.
+- A core built without the integer divider or without SIN / COS reports it in STATUS (flags bits 30 / 31; the builds
+  have the units in both cores). The compiler then replaces the ops:
   - int `/`: 27 instructions through RCP, the integer add / subtract / multiply / compares and SEL (the cores have no
     IOP), exact over the whole 24-bit range;
   - `sin` / `cos`: 17 instructions, a three-part reduction and a polynomial. sin(0) = 0 and cos(0) = 1 exactly, and
     |result| ≤ 1. Up to |x| = 10⁴ the error is at most 4e-5 (sin) / 7e-5 (cos); the unit's is 4e-6.
   - `python3 tools/lower_check.py` checks both on the ISA simulator.
 
-### Linux: Mesa Gallium driver + DRM / KMS kernel driver (`host/linux`)
-- OpenGL ES 2.0 and OpenGL 2.0 (GLSL 1.10) through Mesa 26.3's front ends, with EGL, GLX and GBM; X runs on it with
-  glamor, and KMS shows board-B images on HDMI without a copy.
-- Shaders go from NIR into the Windows compiler's back end (`host/win/shc`: optimizer, register allocator, assembler).
-- dEQP-GLES2 (17 775 cases; A 166 / B 170): 17 275 pass, 8 fail (the projected mipmap cases: board B's texture unit
-  takes one level of detail per 2×2 quad), 492 not supported, no crash.
-- Design, status and how to build: [LINUX.md](LINUX.md) and `host/linux/mesa/README.md`.
-
 ## 3. Games and applications
 
 | title | API | status |
 |---|---|---|
-| OpenArena | OpenGL | plays; timedemo at the game's default settings 31.2 fps at 640×480, 24.0 at 800×600 (A 166 / B 170) |
-| Need for Speed: Hot Pursuit 2 | Direct3D 8 | races run, 22–36 fps at 800×600 (A 147 / B 142); far-depth flicker fixed |
-| Half-Life | OpenGL 1.x | about 60 fps at 640×480; the hang on the first mission's tram ride is fixed in the RTL and in the flashed board A (A 149 and later), not yet replayed in the game |
-| Heroes Chronicles (Heroes III engine) | DirectDraw | menus and play at 800×600×16 |
-| Heroes of Might and Magic IV | DirectDraw | 1024×768×16, native video mode |
+| OpenArena | OpenGL | plays; the timedemo at the game's default settings runs at 51.6 fps at 640×480 and 39.2 at 800×600 (`k7_b11_190`, [conditions](PERF_TESTS.md#openarena-timedemo)) |
+
+Need for Speed: Hot Pursuit 2 (Direct3D 8), Half-Life (OpenGL), Heroes Chronicles and Heroes of Might and Magic IV
+(DirectDraw) have launchers in `host/win`. Their frame rates have not been measured on this design.
 
 ## 4. Known open issues
 
-- **Far depth in OpenGL / OpenGL ES:** reversed depth is done only in Direct3D. In OpenGL, OpenGL ES and the Linux
-  driver, far geometry keeps about 1 % depth resolution at Quake scale.
-  - There, window depth sits just under 1.0, where board A's FP24 resolves about 2⁻¹⁷.
-  - Board A's wider clipper (A 163 and later) does not change this: it rounds every vertex back to FP24.
+- **Timing margin:** `k7_b11_190` misses setup by 0.064 ns on 41 endpoints, at 96.1 % of its slices; `k7_b10_175` meets
+  timing with +0.028 ns, at 95.2 %.
+- **Linux driver not run on the board yet:** the kernel module in `host/linux` supports this design, but it was tested
+  only against a model of the board ([LINUX.md](LINUX.md#6-status)).
+- **Far depth in OpenGL / OpenGL ES:** reversed depth is done only in Direct3D. In OpenGL and OpenGL ES, far geometry
+  keeps about 1 % depth resolution at Quake scale.
+  - There, window depth sits just under 1.0, where FP24 resolves about 2⁻¹⁷.
+  - The clipper's wider format does not change this: every vertex is rounded back to FP24.
 - **GLES contexts share every object:** the Windows `libGLESv2` keeps one set of named objects for all contexts,
   whatever `eglCreateContext`'s share context says. Two unshared contexts that use one name without `glGen*` get one
   object instead of two.
-- **Board B's command-error count** rises by one when a library first looks for 3D textures (once per run of each
-  library test program). The library probes with a one-texel CREATE_VOLUME, which board B (no volume textures)
-  refuses. Count it out when reading B's errors.
-- **Board link:** the A→B link resends what fails its CRC, so nothing is lost. The error rate depends on how the link
-  trained:
-  - some link-ups showed about 5×10⁻⁸ errors per word;
-  - others none in 0.7 G words.
-
-  Board B's receiver may centre on a soft edge of the eye. Not resolved. No soak longer than 25 minutes has been run.
-- **Lost event:** board A once lost a present event after about 71 minutes of uptime (A 130). A run at 4.3 hours of
-  uptime lost none, and it has not been reproduced.
-- **Board B hang:** seen once, in an NFS HP2 race that drew to 128×128 render targets, on a board B older than B 69.
-  - B 69 fixed a similar OpenArena deadlock, which may cover it.
-  - The cause is unknown, and it has not been seen again.
+- **Lost event:** the protocol does not resend an event that is lost on its way to the host.
 - **Shader compiler limits:**
   - no spilling: a program that needs more than the 32 registers a lane has is refused;
   - `for (; i++ < N;)` runs as a general loop (LOOP with a per-lane BREAK), not as a counted one. The result is right
     but slower.
-- **Accepted conformance failures:**
-  - **Linux, dEQP-GLES2:** the 8 projected mipmap cases fail. The TMU takes one level of detail per 2×2 quad, so a
-    pixel or two at a level boundary come out a level off.
-  - **Windows, dEQP-EGL:** the 6 RGB565-window cases of `native_color_mapping` fail in the official run. dEQP reads a
-    16-bit window back from a 32-bit desktop and compares the raw 5- and 6-bit values with 8-bit ones.
-  - **Windows, dEQP-GLES2:** `texture_functions.invalid.texture2dlod_in_fragment` and `texturecubelod_in_fragment`
-    expect a compile error. The fragment core reads a given level, so these programs compile.
-- **Timing margin:**
-  - board B 170 meets timing with 0.000 ns to spare, at 97.0 % of its slices;
-  - board A 166 meets it with +0.008 ns, at 93.1 %.
+- **Accepted conformance failures** of the Windows libraries, whatever the hardware:
+  - **dEQP-EGL:** the 6 RGB565-window cases of `native_color_mapping`. dEQP reads a 16-bit window back from a 32-bit
+    desktop and compares the raw 5- and 6-bit values with 8-bit ones.
+  - **dEQP-GLES2:** `texture_functions.invalid.texture2dlod_in_fragment` and `texturecubelod_in_fragment` expect a
+    compile error. The fragment core reads a given level, so these programs compile.

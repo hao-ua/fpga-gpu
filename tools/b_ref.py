@@ -679,14 +679,21 @@ def gen_frame(seed, ntri=20, WID=64, HGT=32, NL=None):
     texmem = {}
     # BR_TEX2D=1: sampler 1 a 2D texture too; BR_TEXCFG=w,h,levels,filt,fmt[;w,h,levels,filt,fmt]: the samplers' geometry
     # forced (REPEAT, complete) and the second texture placed after the first (the texture-rate benches)
+    # BR_NTEX=n (3..8, with BR_TEXCFG): n samplers of that geometry (fb_bench's tex4 / tex8 shape, BR_PROG0=b_fs_tex4 /
+    # b_fs_tex8); BR_TEXSTEP=words: each texture that far after the one before (fb_bench places its textures 1 MB =
+    # 0x40000 words apart, so they share their cache sets) instead of the first one's size rounded up to 64 K words
     tex = [tr.make_desc(rng, B_TEX_BASE, cube=False),
            tr.make_desc(rng, B_TEX_BASE + 0x10000, cube=(os.environ.get('BR_TEX2D', '0') != '1'))]
+    ntex = int(os.environ.get('BR_NTEX', '2'))
+    assert 2 <= ntex <= 8 and (ntex == 2 or os.environ.get('BR_TEXCFG')), "BR_NTEX: 2..8, more than 2 with BR_TEXCFG"
+    tex += [dict(tex[0]) for _ in range(ntex - 2)]
     if os.environ.get('BR_TEXCFG'):
         specs = os.environ['BR_TEXCFG'].split(';')
         for k, d in enumerate(tex):
             w, h, lv, filt, fm = (int(x, 0) for x in specs[min(k, len(specs) - 1)].split(','))
             d.update(w=w, h=h, d=1, levels=lv, filt=filt, fmt=fm, wrap_s=0, wrap_t=0, wrap_r=0, cube=0, vol=0, incomplete=0)
-        tex[1]['base'] = B_TEX_BASE + ((tr.level_offsets(tex[0])[1] + 0xFFFF) & ~0xFFFF)
+        step = int(os.environ.get('BR_TEXSTEP', '0'), 0) or ((tr.level_offsets(tex[0])[1] + 0xFFFF) & ~0xFFFF)
+        for k in range(1, ntex): tex[k]['base'] = B_TEX_BASE + k * step
     for d in tex:
         d['incomplete'] = 0
         tr.make_texture(rng, texmem, d['base'], d)
@@ -694,7 +701,7 @@ def gen_frame(seed, ntri=20, WID=64, HGT=32, NL=None):
         b = a & ~7
         ddr[b] = ddr.get(b, 0) | (v << (32 * (a & 7)))
     def tex_fn(samp, mode, coords):
-        d = tex[samp] if samp < 2 else dict(tex[0], incomplete=1)
+        d = tex[samp] if samp < ntex else dict(tex[0], incomplete=1)
         return tr.sample(d, texmem, dict(samp=samp, mode=mode, c=[tuple(coords[p * 4 + c] for c in range(4))
                                                                    for p in range(4)]), f24)
     def sampler_bits(d):
@@ -702,8 +709,8 @@ def gen_frame(seed, ntri=20, WID=64, HGT=32, NL=None):
                 | d['wrap_s'] << 74 | d['wrap_t'] << 76 | d['incomplete'] << 79 | d['cube'] << 80)
     progs = {}
     # the texture-study programs join the list only when BR_PROG0 names one of them: the draw count follows the
-    # list and the triangles' random state follows the draws, so the standard frames (seed 1 = 299 quads) must not change
-    # and the study frames must stay the ones measured (all four appended)
+    # list and the triangles' random state follows the draws, so appending them always would change the standard
+    # frames (seed 1 = 299 quads)
     prog0 = os.environ.get('BR_PROG0', 'b_fs_two')
     study = ('b_fs_tex1', 'b_fs_tex2', 'b_fs_tex1m', 'b_fs_tex2p' if prog0 == 'b_fs_tex2p' else 'b_fs_tex2m')   # the packed form in b_fs_tex2m's place: the same draws
     # BR_PROG0=b_fs_alu16 / b_fs_alu64: fb_bench's alu_16 / alu_64 shape — two uniforms and 16 / 64 chained vec4
@@ -716,7 +723,9 @@ def gen_frame(seed, ntri=20, WID=64, HGT=32, NL=None):
     # BR_PROG0=b_fs_oa_*: OpenArena's fixed-function programs and their constant-colour
     # variants (tests/b_fs_oa_*.sasm), as draw 0 of a BR_LAYERS frame
     oa = (prog0,) if prog0.startswith('b_fs_oa_') else ()
-    for name in ('b_fs_flat', 'b_fs_two', 'b_fs_disc', 'b_fs_depth', 'b_fs_point', 'b_fs_tex', 'b_fs_cube') + (study if prog0 in study else ()) + alu + skt + oa:
+    # BR_PROG0=b_fs_tex4 / b_fs_tex8: fb_bench's tex4_bilinear / tex8_bilinear program (with BR_NTEX=4 / 8) as draw 0
+    texn = (prog0,) if prog0 in ('b_fs_tex4', 'b_fs_tex8') else ()
+    for name in ('b_fs_flat', 'b_fs_two', 'b_fs_disc', 'b_fs_depth', 'b_fs_point', 'b_fs_tex', 'b_fs_cube') + (study if prog0 in study else ()) + alu + skt + oa + texn:
         lines = open(os.path.join(os.path.dirname(__file__), '..', 'tests', name + '.sasm')).read().split('\n')
         words, _ = isa64.assemble(lines)
         mask = 0
@@ -756,7 +765,8 @@ def gen_frame(seed, ntri=20, WID=64, HGT=32, NL=None):
         d.paddr = B_PROG_BASE + i * 4096
         for k, b in enumerate(words_to_bursts(list(d.w32))): ddr[d.paddr + 8 * k] = b
         sw = pack_state(d.st, d.paddr, len(d.words), len(d.uni))
-        bucket = words_to_bursts(sw) + [sampler_bits(tex[0]) | sampler_bits(tex[1]) << 128, 0, 0, 0]   # state, samplers
+        sb = [sampler_bits(t) for t in tex] + [0] * (8 - ntex)
+        bucket = words_to_bursts(sw) + [sb[2 * k] | sb[2 * k + 1] << 128 for k in range(4)]   # state, samplers (two a burst)
         for k in range(0, len(d.uni), 2):
             u = d.uni[k:k + 2] + [[0] * 4] * (2 - len(d.uni[k:k + 2]))
             bucket.append(sum(u[h][c] << (h * 128 + 32 * c) for h in range(2) for c in range(4)))
@@ -809,6 +819,10 @@ def gen_frame(seed, ntri=20, WID=64, HGT=32, NL=None):
           zs = [enc(F(rng.uniform(0, 1))) for _ in range(3)]
           if rng.randrange(4) == 0: zs = [zs[0]] * 3
         qv = [rcp(enc(F(rng.uniform(0.3, 30)))) for _ in range(3)]
+        # BR_W1=1: every vertex at w = 1 — no perspective, the varyings linear over the window (a 2D layer, as fb_bench's
+        # full-screen quads: with BR_UVSCREEN exactly that many texels per pixel everywhere). The random values above
+        # are still drawn, so frames without it are unchanged.
+        if os.environ.get('BR_W1') == '1': qv = [rcp(enc(F(1)))] * 3
         lo = -1.2 if d.prog == 'b_fs_cube' else 0                 # cube directions of any sign
         fv = [[[enc(F(rng.uniform(lo, 1.2))) for _ in range(4)] for _ in range(3)] for _ in range(8)]
         if d.prog == 'b_fs_tex2p':                                    # row 0's zw = row 1's xy: b_fs_tex2m's lightmap coordinate
@@ -817,11 +831,16 @@ def gen_frame(seed, ntri=20, WID=64, HGT=32, NL=None):
         # target (rows 0 and 1 xy, row 0 zw) — texel density k x (texture size / target size), 1 texel per pixel for a 256²
         # texture on a 256-wide target, as a game's world surfaces; neighbouring triangles then share texels, random
         # coordinates do not. The random values above are still drawn, so frames without it are unchanged.
+        # BR_UVSCREEN=ku,kv: the repeats across the width and down the height apart (a target that is not square:
+        # WID / 256 and HGT / 256 give a 256² texture one texel per pixel both ways).
+        # BR_UVOFF=d (a fraction, with BR_UVSCREEN): d added to u — the texture scrolled across by d of its width, so
+        # the texel pairs of a pixel fall elsewhere in their 8-texel bursts.
         uvs = os.environ.get('BR_UVSCREEN')
         if uvs:
-            kk = F(uvs)
+            kk, kv = (F(x) for x in (uvs.split(',') * 2)[:2])
+            du = F(os.environ.get('BR_UVOFF', '0'))
             for v in range(3):
-                u, w = enc(P[v][0] * kk / WID), enc(P[v][1] * kk / HGT)
+                u, w = enc(P[v][0] * kk / WID + du), enc(P[v][1] * kv / HGT)
                 fv[0][v][0:4] = [u, w, u, w]
                 fv[1][v][0:2] = [u, w]
         dzdx, dzdy = dz_grad(zs, P, a2)                               # as A's setup computes them
@@ -1016,14 +1035,15 @@ def gen_frame(seed, ntri=20, WID=64, HGT=32, NL=None):
         cmd(0x04, [1, a * 4] + [(raw[a] >> (32 * k)) & 0xFFFFFFFF for k in range(8)])   # MEM_WRITE one burst
     cmd(0x11, [0xC000, B_RT_BASE * 4, WID * bpp | tfmt[fmt] << 16 | 1 << 24, WID | HGT << 16, 1 | 1 << 8])   # target (GL origin)
     if ds: cmd(0x11, [0xC003, B_DSI_BASE * 4, WID * 4 | 0x10 << 16 | 1 << 24, WID | HGT << 16, 1 | 1 << 8])   # D24S8
+    th = [0xC001, 0xC002] + [0xC004 + j for j in range(ntex - 2)]     # the textures' handles (0xC003: the depth-stencil image)
     for j, d in enumerate(tex):
         tbpp = 4 if d['fmt'] == 0 else 2
-        cmd(0x11, [0xC001 + j, d['base'] * 4, d['w'] * tbpp | tfmt[d['fmt']] << 16, d['w'] | d['h'] << 16,
+        cmd(0x11, [th[j], d['base'] * 4, d['w'] * tbpp | tfmt[d['fmt']] << 16, d['w'] | d['h'] << 16,
                    d['levels'] | (6 if d['cube'] else 1) << 8])
     for d in draws:
         sw = pack_state(d.st, 0, 0, 0)
         samp = [(tex[j]['incomplete'] << 24 | tex[j]['wrap_t'] << 22 | tex[j]['wrap_s'] << 20 | tex[j]['filt'] << 16 |
-                 (0xC001 + j)) for j in range(2)] + [0] * 6
+                 th[j]) for j in range(ntex)] + [0] * (8 - ntex)
         body = [d.id] + sw[:11] + [(len(d.words) << 16) | (0x8000 | draws.index(d)), 0, len(d.uni), sw[13]] + samp
         for u in d.uni: body += [u[c] for c in range(4)]
         cmd(0x50, body)

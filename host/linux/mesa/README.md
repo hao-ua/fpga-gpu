@@ -176,14 +176,14 @@ board B rewrites the target band by band while the pass's fragments read it; so 
 extension asks (`fg_egl_gl` test 14).
 
 Flushes: a flush that submitted work waits for the one four flushes back (`FPGAGPU_FLUSH_DEPTH`, 0 = no wait), so a
-process that makes work faster than the boards do it does not queue it ever deeper (a dragged window trailed the
-pointer by ~130 ms; now ~15 ms). A flush at the end of a frame also waits for the frame before (one frame in flight).
+process that makes work faster than the boards do it does not queue it ever deeper (a dragged window trails the
+pointer by ~15 ms instead of ~130). A flush at the end of a frame also waits for the frame before (one frame in flight).
 
 Contexts: the boards hold one context's state at a time (its programs, attributes, uniforms, draw states by id), and
 a context that takes them from another sends its own again. The kernel keeps processes' passes apart (PASS), not the
 contexts of one file: a context of the screen opening a pass waits until another's pass ends (at most 5 s, as the
-kernel waits), and claims the boards inside its pass. Two threads drawing at once in two contexts with different
-programs drew wrong frames before (2 of 6 runs; `fg_egl_threads`), none since.
+kernel waits), and claims the boards inside its pass. `fg_egl_threads` checks it: two threads drawing at once in two
+contexts with different programs.
 
 Targets: board B renders at most 1280 wide. A framebuffer with a wider attachment (a texture level or a renderbuffer)
 is GL_FRAMEBUFFER_UNSUPPORTED, the spec's answer for what an implementation cannot render (`apply.sh` adds the check
@@ -215,7 +215,8 @@ has mapped.
 
 ## Test
 
-`host/linux/tools/fg_egl_clear.c`: GBM + EGL (no surface) on `/dev/dri/renderD129`, an ES 2.0 context, a 64 x 64
+`host/linux/tools/fg_egl_clear.c`: GBM + EGL (no surface) on the render node given as its argument (default
+`/dev/dri/renderD129`: the boards beside one other GPU), an ES 2.0 context, a 64 x 64
 RGBA8 framebuffer object, two clears read back and checked pixel by pixel, then a texture uploaded with
 `glTexImage2D` and read back through a framebuffer object; it fails if the context is not on the fpgagpu driver.
 

@@ -1,7 +1,7 @@
 // attr_conv — one vertex-attribute component from its client format to FP24 (ES 2.0 §2.8 glVertexAttribPointer types,
 //   §2.1.2 the conversions). Pipeline: latency 6, II = 1 (in_valid -> out_valid 6 cycles later; for timing at 120 MHz
-//   the input is registered — the feed's constant block RAM -> the byte select -> the type decode and the 48-bit negate
-//   would be 19 logic levels — and the converter's normalize is split from its round).
+//   the input is registered — the feed's constant block RAM -> the byte select -> the type decode and the component's
+//   absolute value are too long for one cycle — and the converter's normalize is split from its round).
 //   ty: 0 BYTE, 1 UNSIGNED_BYTE, 2 SHORT, 3 UNSIGNED_SHORT, 4 FIXED, 5 FLOAT (IEEE 754 binary32), 6 FP24 (the GPU's own
 //   format in the low 24 bits of a 32-bit word, taken as is). raw holds the component's bytes in its low bits, little
 //   endian (a BYTE in [7:0], a SHORT in [15:0]).
@@ -30,7 +30,7 @@ module attr_conv #(
 );
     localparam int W = 1 + EXP_W + MAN_W;
     localparam int BIAS = (1 << (EXP_W-1)) - 1;                 // 63
-    localparam int IW = 49;                                     // the signed 48-bit magnitude for the integer path
+    localparam int IW = 49;                                     // the integer path's value: the sign and a 48-bit magnitude
     localparam [2:0] T_BYTE = 3'd0, T_UBYTE = 3'd1, T_SHORT = 3'd2, T_USHORT = 3'd3, T_FIXED = 3'd4, T_FLOAT = 3'd5, T_FP24 = 3'd6;
     // ---- stage P: the input registered
     reg         p_v, p_nm; reg [31:0] raw_p; reg [2:0] ty_p;
@@ -79,16 +79,16 @@ module attr_conv #(
         else if (f_exr > 10'sd63)   fres = {f_s, {EXP_W{1'b1}}, {MAN_W{1'b0}}};                      // overflow (after rounding)
         else                        fres = {f_s, EXP_W'(f_exr + 10'sd63), f_man};
     end
-    reg a_v; reg signed [IW-1:0] a_ival; reg [5:0] a_eadj; reg [2:0] a_ty; reg [W-1:0] a_fres, a_rres;
+    reg a_v; reg [IW-1:0] a_ival; reg [5:0] a_eadj; reg [2:0] a_ty; reg [W-1:0] a_fres, a_rres;
     always @(posedge clk) begin
         a_v <= p_v & ~rst;
-        a_ival <= sgn ? -$signed({1'b0, mag48}) : $signed({1'b0, mag48});
+        a_ival <= {sgn, mag48};
         a_eadj <= eadj; a_ty <= ty_p; a_fres <= fres; a_rres <= raw_p[W-1:0];
     end
-    // ---- the integer -> float converter (3 cycles: SPLIT, the 49-bit normalize apart from the round / pack — in one
-    //      stage they are 24 logic levels, too slow at 120 MHz) with the FLOAT / FP24 results carried alongside
+    // ---- the integer -> float converter (3 cycles: SPLIT, the 48-bit normalize apart from the round / pack — in one
+    //      stage they are too slow at 120 MHz) on the sign and magnitude, with the FLOAT / FP24 results carried alongside
     wire i_v; wire [W-1:0] i_r;
-    float_cvt_i2f #(.IW(IW), .EXP_W(EXP_W), .MAN_W(MAN_W), .SPLIT(1'b1)) u_i2f (.clk, .rst, .in_valid(a_v), .ival(a_ival), .out_valid(i_v), .result(i_r));
+    float_cvt_i2f #(.IW(IW), .EXP_W(EXP_W), .MAN_W(MAN_W), .SPLIT(1'b1), .SMAG(1'b1)) u_i2f (.clk, .rst, .in_valid(a_v), .ival(a_ival), .out_valid(i_v), .result(i_r));
     reg [5:0] b_eadj, c_eadj, d_eadj; reg [2:0] b_ty, c_ty, d_ty; reg [W-1:0] b_fres, c_fres, d_fres, b_rres, c_rres, d_rres;
     always @(posedge clk) begin
         b_eadj <= a_eadj; b_ty <= a_ty; b_fres <= a_fres; b_rres <= a_rres;

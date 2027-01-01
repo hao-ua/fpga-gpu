@@ -3,7 +3,9 @@
  * fpgagpu_selftest: the fpgagpu driver's buffer objects, SUBMIT, WAIT and READ, end to end through the boards.
  *   1. a 64 x 64 RGBA8 image on board B: FILL_IMAGE with a colour, read back in RGBA8888, every pixel compared;
  *   2. a 4 KB buffer on board A: WRITE_BUFFER of a pattern, read back, compared;
- *   3. SUBMIT of a command the kernel must refuse (MEM_WRITE) and of a handle that is not in the BO list.
+ *   3. SUBMIT of a command the kernel must refuse (MEM_WRITE) and of a handle that is not in the BO list;
+ *   4. memory that passes between the sides: an image is closed while copies still read it, and a board-A buffer made
+ *      and written at once. On a one-chip design both come from one heap: the copies must not see the buffer's bytes.
  *   cc -O2 -Wall -I/usr/include/libdrm -I../kernel/include/uapi/drm fpgagpu_selftest.c -o fpgagpu_selftest
  */
 #include <errno.h>
@@ -21,6 +23,7 @@
 #define T_MEM_WRITE	0x04
 #define T_WRITE_BUFFER	0x20
 #define T_FILL_IMAGE	0x24
+#define T_COPY_IMAGE	0x25
 
 static int fails;
 
@@ -81,6 +84,101 @@ static int wait_fence(int fd, uint64_t fence)
 	struct drm_fpgagpu_wait w = { .fence = fence, .timeout_ns = 5000000000ll };
 
 	return ioctl(fd, DRM_IOCTL_FPGAGPU_WAIT, &w) ? -errno : 0;
+}
+
+static void put16(uint8_t *p, uint16_t v)
+{
+	memcpy(p, &v, 2);
+}
+
+static void close_bo(int fd, uint32_t handle)
+{
+	struct drm_gem_close c = { .handle = handle };
+
+	ioctl(fd, DRM_IOCTL_GEM_CLOSE, &c);
+}
+
+/* test 4: ROUNDS times, a SIDE x SIDE image filled, copied COPIES times and closed; then a buffer of its size, whose
+ * last TAIL bytes are written; the copy must hold the fill colour everywhere */
+#define SIDE	512
+#define ROUNDS	32
+#define COPIES	8
+#define TAIL	(64 * 1024)
+#define CHUNK	1024
+static void test_sides(int fd)
+{
+	static uint8_t cmds[TAIL / CHUNK * (12 + CHUNK)];
+	static uint32_t pix[SIDE * SIDE];
+	struct drm_fpgagpu_bo_create dst = { .kind = FPGAGPU_BO_B_IMAGE, .usage = 0x9, .pitch = SIDE * 4, .width = SIDE,
+					     .height = SIDE, .levels = 1, .layers = 1 };
+	struct drm_fpgagpu_read rd = { .data = (uintptr_t)pix, .size = sizeof(pix), .w = SIDE, .h = SIDE, .tformat = 0x01 };
+	int round, i, r, errs = 0, bad = 0, same = 0;
+
+	if (ioctl(fd, DRM_IOCTL_FPGAGPU_BO_CREATE, &dst)) {
+		check(0, "BO_CREATE of the copy's destination");
+		return;
+	}
+	rd.handle = dst.handle;
+	for (round = 0; round < ROUNDS; round++) {
+		struct drm_fpgagpu_bo_create src = dst, buf = { .kind = FPGAGPU_BO_A_BUFFER, .size = sizeof(pix) };
+		uint32_t value = 0xFF000000u | (uint32_t)(round + 1) * 0x070503u, bos[2], off;
+		uint8_t b[8 + CHUNK] = { 0 };
+		size_t n;
+
+		src.handle = 0;
+		src.size = 0;
+		src.board_handle = 0;
+		src.board_addr = 0;
+		if (ioctl(fd, DRM_IOCTL_FPGAGPU_BO_CREATE, &src)) {
+			errs++;
+			break;
+		}
+		put16(b, (uint16_t)src.board_handle);
+		b[4] = 0x01;
+		b[5] = 0xF;
+		put16(b + 12, SIDE);
+		put16(b + 14, SIDE);
+		memcpy(b + 16, &value, 4);
+		n = put_cmd(cmds, T_FILL_IMAGE, b, 20);
+		memset(b, 0, sizeof(b));
+		put16(b, (uint16_t)src.board_handle);
+		put16(b + 4, (uint16_t)dst.board_handle);
+		put16(b + 12, SIDE);
+		put16(b + 14, SIDE);
+		put16(b + 20, SIDE);
+		put16(b + 22, SIDE);
+		for (i = 0; i < COPIES; i++)
+			n += put_cmd(cmds + n, T_COPY_IMAGE, b, 36);
+		bos[0] = src.handle;
+		bos[1] = dst.handle;
+		errs += submit(fd, cmds, n, bos, 2, NULL) != 0;
+		close_bo(fd, src.handle);
+
+		if (ioctl(fd, DRM_IOCTL_FPGAGPU_BO_CREATE, &buf)) {
+			errs++;
+			break;
+		}
+		same += buf.board_addr == src.board_addr;
+		memset(b, 0xA5, sizeof(b));
+		put16(b, (uint16_t)buf.board_handle);
+		put16(b + 2, 0);
+		for (off = 0, n = 0; off < TAIL; off += CHUNK) {
+			uint32_t at = (uint32_t)sizeof(pix) - TAIL + off;
+
+			memcpy(b + 4, &at, 4);
+			n += put_cmd(cmds + n, T_WRITE_BUFFER, b, sizeof(b));
+		}
+		errs += submit(fd, cmds, n, &buf.handle, 1, NULL) != 0;
+		r = ioctl(fd, DRM_IOCTL_FPGAGPU_READ, &rd);
+		errs += r != 0;
+		for (i = 0; !r && i < SIDE * SIDE; i++)
+			bad += pix[i] != value;
+		close_bo(fd, buf.handle);
+	}
+	close_bo(fd, dst.handle);
+	printf("    %d of %d buffers at the closed image's address, %d wrong pixels\n", same, ROUNDS, bad);
+	check(!errs, "every BO_CREATE, SUBMIT and READ");
+	check(!errs && !bad, "the copies hold what the closed images held");
 }
 
 int main(void)
@@ -171,6 +269,9 @@ int main(void)
 		n = put_cmd(cmds, T_FILL_IMAGE, fill, sizeof(fill));
 		check(submit(fd, cmds, n, NULL, 0, NULL) == -EACCES, "a handle missing from the BO list is refused (EACCES)");
 	}
+
+	printf("memory that passes between the sides\n");
+	test_sides(fd);
 	close(fd);					/* closing the handles sends DESTROY */
 	printf("%s\n", fails ? "SELFTEST FAILED" : "SELFTEST PASSED");
 	return fails != 0;

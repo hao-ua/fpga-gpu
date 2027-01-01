@@ -215,6 +215,7 @@ def run_test(bd, t, W, H, secs, textures_up):
     if st.get('layout', 0) >= 9: rate += f" a_visits={((st['a_visits'] - st0['a_visits']) & 0xFFFFFFFF) / n:.0f}/frame"
     print(f"RESULT {t.name} fps={fps:.2f} {rate} b_frame_ms={bms:.2f} a_geom_ms={ams:.2f} instr={len(wf)} vs_instr={len(wv)} frames={n} | " + fp.b_frame_split(st))
     if st.get('layout', 0) >= 10: print(f"  PROFILE {t.name} " + fp.a_geom_split(st, st0, n))
+    if st.get('layout', 0) >= 14: print(f"  SETUP {t.name} " + fp.a_setup_split(st, st0, n))
     if st.get('layout', 0) >= 12: print(f"  CZ {t.name} " + fp.a_cz_split(st, st0, n))
     sys.stdout.flush()
     return fps

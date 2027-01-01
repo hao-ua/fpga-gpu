@@ -58,7 +58,6 @@ module xfer_lin #(
 
     typedef enum logic [2:0] {X_IDLE, X_WRITE, X_READ, X_MTW, X_MTV, X_DONE} xst_t;
     xst_t       xs;
-    reg [29:0]  a_addr, a_len;
     reg [31:0]  a_seed;
     reg [1:0]   a_flags;
     reg [1:0]   s;                            // addr[1:0]
@@ -97,29 +96,45 @@ module xfer_lin #(
     // cycle (timing: the count adders -> r_en -> the arbiter's read-first grant -> b_rop's writer does not fit one cycle)
     reg         rd_room;
     always @(posedge clk) rd_room <= (st_cnt + outstanding) < ((1 << RD_AW) - 1);
-    assign r_en   = rd_phase && (rd_cmd != nb) && rd_room;
+    // read commands still to issue (rd_cmd != nb), in a register that follows the two counts: the read request is a
+    // function of registers only (the 25-bit compare is not in front of the arbiter)
+    reg         rd_more;
+    wire [24:0] rd_cmd_n = rd_cmd + 1'b1;
+    wire [24:0] nb_n = (cmd_len == 0) ? 25'd0 : (((cmd_addr + cmd_len - 30'd1) >> 5) - (cmd_addr >> 5) + 25'd1);
+    assign r_en   = rd_phase && rd_more && rd_room;
     assign r_addr = {1'b0, b0 + rd_cmd, 3'b000};
     sfifo #(.W(256), .AW(RD_AW)) u_st (.clk(clk), .rst(rst), .wen(r_valid), .wdata(rdata), .full(),
         .count(st_cnt), .ren(st_pop), .rdata(st_d), .rvalid(st_v));
 
     // ---------------- write align + pack state ----------------
+    // the burst being packed is the FIFO's write register itself: a word goes straight into its lane, the last one raises
+    // bf_wen, and the FIFO takes the burst at the edge the next word lands on
     reg  [28:0]  j;                           // aligned word index
     reg  [31:0]  prev;
-    reg  [255:0] bur_d;
-    reg  [31:0]  bur_be;
     reg          wpack_done;
+    reg          bur_new;                     // the next word is the first of its burst: the other lanes are masked
+    reg          j_last;                      // j is the last aligned word (j == naw - 1), a register that follows j
+    reg  [28:0]  naw1;                        // naw - 1
+    reg  [1:0]   e_l;                         // the last aligned word's last byte
     wire [2:0]   wslot   = slot0 + j[2:0];
-    wire         need_in = (j < nin);
+    // input words still to take (j < nin), in a register that follows j: the 29-bit compare is not in front of
+    // wd_ready
+    reg          need_in;
+    wire [28:0]  j_n     = j + 1'b1;
     wire [31:0]  cur     = need_in ? wd_data : 32'h0;
     wire [63:0]  cp      = {cur, prev};
     wire [31:0]  aligned = (s == 2'd0) ? cur : (cp >> (32 - 8*s));
-    wire         wstep   = (xs == X_WRITE) && !wpack_done && bf_room && (!need_in || wd_valid);
-    assign wd_ready = wstep && need_in;
+    wire         wroom   = (xs == X_WRITE) && !wpack_done && bf_room;
+    wire         wstep   = wroom && (!need_in || wd_valid);
+    // ready does not depend on valid: a word is taken in a cycle with both (a source that shares this port with
+    // another one does not see the other's valid in its ready)
+    assign wd_ready = wroom && need_in;
+    // the word's valid bytes: from byte s of the first aligned word to byte e_l of the last one
+    reg          j_first;                     // j == 0
     reg  [3:0]   be;
     integer l;
     always @(*) begin
-        for (l = 0; l < 4; l = l + 1)
-            be[l] = ({j, 2'b00} + l >= s) && ({j, 2'b00} + l < s + a_len);
+        for (l = 0; l < 4; l = l + 1) be[l] = (!j_first || 2'(l) >= s) && (!j_last || 2'(l) <= e_l);
     end
 
     // memtest write generator
@@ -152,12 +167,16 @@ module xfer_lin #(
         first8 = 3'd0;
         for (int q = 7; q >= 0; q--) if (b[q]) first8 = 3'(q);
     endfunction
+    // the read walk's step: a word out of the staging, or the last, partial word of an unaligned read
+    wire a_step = (a < naw) ? (st_v && !st_pop && (((s == 2'd0) || (a != 0)) ? can_out : 1'b1))
+                            : (a == naw && s != 2'd0 && naw == nout && can_out);
+    always @(posedge clk) if (xs == X_IDLE) a <= '0; else if (xs == X_READ && a_step) a <= a + 1'b1;
     always @(posedge clk) begin
         bf_wen <= 1'b0; st_pop <= 1'b0; mt_cv <= 1'b0;
         mt_done_i <= 1'b0; mt_done_q <= mt_done_i;   // done follows the last burst's count by the cycle the count takes
         if (rd_valid_o && rd_ready_o) rd_valid_o <= 1'b0;
         if (rst) begin
-            xs <= X_IDLE; wr_dat <= 0; wr_cmd <= 0; rd_cmd <= 0; rd_ret <= 0; rd_valid_o <= 1'b0;
+            xs <= X_IDLE; wr_dat <= 0; wr_cmd <= 0; rd_cmd <= 0; rd_ret <= 0; rd_valid_o <= 1'b0; rd_more <= 1'b0;
             mt_errors <= 0; mt_first_bad <= 0; mt_cv <= 1'b0; mt_done_i <= 1'b0; mt_done_q <= 1'b0;
         end else begin
             if (MT_PIPE && mt_cv && mt_ne != 8'd0) begin
@@ -166,19 +185,23 @@ module xfer_lin #(
             end
             if (bf_pop)        wr_dat <= wr_dat + 1'b1;
             if (w_en && w_rdy) wr_cmd <= wr_cmd + 1'b1;
-            if (r_en && r_rdy) rd_cmd <= rd_cmd + 1'b1;
+            if (r_en && r_rdy) begin rd_cmd <= rd_cmd_n; rd_more <= (rd_cmd_n != nb); end
             if (r_valid)       rd_ret <= rd_ret + 1'b1;
             case (xs)
                 X_IDLE: if (cmd_valid) begin
-                    a_addr <= cmd_addr; a_len <= cmd_len; a_seed <= cmd_seed; a_flags <= cmd_flags;
+                    a_seed <= cmd_seed; a_flags <= cmd_flags;
                     s <= cmd_addr[1:0]; slot0 <= cmd_addr[4:2]; b0 <= cmd_addr[29:5];
-                    nb   <= (cmd_len == 0) ? 25'd0 : (((cmd_addr + cmd_len - 30'd1) >> 5) - (cmd_addr >> 5) + 25'd1);
+                    nb   <= nb_n;
                     nin  <= (cmd_len + 30'd3) >> 2;
                     naw  <= ({1'b0, cmd_addr[1:0]} + cmd_len + 30'd3) >> 2;
+                    naw1 <= 29'((30'(cmd_addr[1:0]) + cmd_len - 30'd1) >> 2);
+                    e_l  <= cmd_addr[1:0] + cmd_len[1:0] - 2'd1;
+                    j_first <= 1'b1; bur_new <= 1'b1;
+                    j_last  <= (cmd_len[29:3] == 27'd0) && ({2'b00, cmd_addr[1:0]} + cmd_len[2:0] <= 4'd4);   // naw == 1
                     nout <= (cmd_len + 30'd3) >> 2;
-                    wr_dat <= 0; wr_cmd <= 0; rd_cmd <= 0; rd_ret <= 0;
-                    j <= 0; prev <= 0; bur_be <= 0; wpack_done <= (cmd_len == 0);
-                    a <= 0; rprev <= 0; mk <= 0; mt_errors <= 0; mt_first_bad <= 0;
+                    wr_dat <= 0; wr_cmd <= 0; rd_cmd <= 0; rd_ret <= 0; rd_more <= (nb_n != 25'd0);
+                    j <= 0; need_in <= (cmd_len != 0); prev <= 0; wpack_done <= (cmd_len == 0);
+                    mk <= 0; mt_errors <= 0; mt_first_bad <= 0;
                     if (cmd_len == 0) begin
                         xs <= X_DONE;
                         if (cmd_op == OP_MEMTEST) mt_done_i <= 1'b1;
@@ -191,23 +214,18 @@ module xfer_lin #(
                 // ---------------- write ----------------
                 X_WRITE: begin
                     if (wstep) begin
-                        bur_d[wslot*32 +: 32] <= aligned;
-                        if (wslot == 3'd7 || j == naw - 1) begin
-                            bf_wen <= 1'b1;
-                            bf_wd  <= {~(bur_be | ({28'h0, be} << (wslot*4))),
-                                       (bur_d & ~(256'hFFFFFFFF << (wslot*32))) | ({224'h0, aligned} << (wslot*32))};
-                            bur_be <= 0;
-                        end else bur_be <= bur_be | ({28'h0, be} << (wslot*4));
+                        if (wslot == 3'd7 || j_last) bf_wen <= 1'b1;
+                        bur_new <= (wslot == 3'd7);
                         prev <= cur;
-                        j <= j + 1'b1;
-                        if (j == naw - 1) wpack_done <= 1'b1;
+                        j <= j_n; need_in <= (j_n < nin); j_first <= 1'b0; j_last <= (j_n == naw1);
+                        if (j_last) wpack_done <= 1'b1;
                     end
                     if (wpack_done && !bf_v && !bf_wen && wr_cmd == nb && wr_dat == nb) xs <= X_DONE;
                 end
                 // ---------------- memtest write ----------------
                 X_MTW: begin
                     if (mk != nb && bf_room) begin
-                        bf_wen <= 1'b1; bf_wd <= {32'h0, pat}; mk <= mk + 1'b1;
+                        bf_wen <= 1'b1; mk <= mk + 1'b1;                     // (the pattern into bf_wd: below)
                     end
                     if (mk == nb && !bf_v && !bf_wen && wr_cmd == nb && wr_dat == nb) begin
                         wr_dat <= 0; wr_cmd <= 0; mk <= 0;
@@ -247,10 +265,9 @@ module xfer_lin #(
                             else if (a != 0) begin rd_valid_o <= 1'b1; rd_data_o <= rcp >> (8*s); end
                             rprev <= aw;
                             if (rslot == 3'd7 || a == naw - 1) st_pop <= 1'b1;
-                            a <= a + 1'b1;
                         end
                     end else if (a == naw && s != 2'd0 && naw == nout) begin
-                        if (can_out) begin rd_valid_o <= 1'b1; rd_data_o <= fcp >> (8*s); a <= a + 1'b1; end
+                        if (can_out) begin rd_valid_o <= 1'b1; rd_data_o <= fcp >> (8*s); end
                     end else if (!rd_valid_o || rd_ready_o) begin
                         if (rd_cmd == nb && rd_ret == nb) xs <= X_DONE;
                     end
@@ -260,5 +277,30 @@ module xfer_lin #(
             endcase
         end
     end
+    // the FIFO's write register {byte masks, data}, a lane at a time: the packer's word, or the memory test's pattern (which
+    // is written whole each cycle of its phase and pushed by bf_wen). The packer's lane loads on every cycle of a write:
+    // while its word has not come the lane holds whatever the port shows, the cycle that takes the word leaves the word in
+    // it (the next cycle's load is another lane's, or meets the FIFO taking the whole burst)
+    always @(posedge clk) for (int q = 0; q < 8; q++) begin
+        if (xs == X_MTW)                                bf_wd[q*32 +: 32] <= pat[q*32 +: 32];
+        else if (xs == X_WRITE && wslot == 3'(q))       bf_wd[q*32 +: 32] <= aligned;
+        if (xs == X_MTW)                                bf_wd[256 + q*4 +: 4] <= 4'h0;
+        else if (xs == X_WRITE && wslot == 3'(q))       bf_wd[256 + q*4 +: 4] <= ~be;
+        else if (xs == X_WRITE && bur_new)              bf_wd[256 + q*4 +: 4] <= 4'hF;
+    end
+    // synthesis translate_off
+    // the last-word flag is (j == naw - 1) in every cycle a word can be packed
+    always @(posedge clk)
+        if (!rst && xs == X_WRITE && !wpack_done && (j_last !== (j == naw - 1)))
+            $error("xfer_lin: j_last %b with j %0d, naw %0d", j_last, j, naw);
+    // rd_more is (rd_cmd != nb) in every cycle of a read phase
+    always @(posedge clk)
+        if (!rst && rd_phase && (rd_more !== (rd_cmd != nb)))
+            $error("xfer_lin: rd_more %b with rd_cmd %0d, nb %0d", rd_more, rd_cmd, nb);
+    // need_in is (j < nin) in every cycle of a write
+    always @(posedge clk)
+        if (!rst && xs == X_WRITE && (need_in !== (j < nin)))
+            $error("xfer_lin: need_in %b with j %0d, nin %0d", need_in, j, nin);
+    // synthesis translate_on
 endmodule
 `default_nettype wire

@@ -10,7 +10,7 @@ Python 3, standard library only.
 | `fb_a_test.py` | board A acceptance test: registers, PHY ID, MEMTEST, error events, byte-exact buffer and raw memory round trips, throughput |
 | `eth_rx_sweep.py` | 1000 Mbit/s RGMII receive timing sweep over the 32 IDELAY taps (`--rxdly 0|1`, `--set` applies the centre of the error-free window) |
 | `phy_opt.py` | change RXDLY / 1000BASE-T advertisement / tap safely (PHY option trial: reverts after 8 s if the host loses contact) |
-| `udp_blast.ps1` | native Windows paced UDP blast for line-rate receive tests (no Python needed) |
+| `udp_blast.ps1` | native Windows paced UDP blast for line-rate receive tests (no Python needed; `-Ip`, else `GPU2_IP`) |
 | `fb_mode.py`, `fb_image.py` | board B over the link: video mode / present; show a picture (CREATE_IMAGE + WRITE_IMAGE + PRESENT, `--verify` reads it back) |
 | `fb_video.py` | play video on board B's HDMI: a file through ffmpeg, a generated test animation (`--test`) or raw frames (`--raw`); double-buffered, presents locked to B's vsync (see "Video" below) |
 | `fb_geom_test.py`, `fb_3d_test.py` | 3D on the two boards: A's geometry records against the model; a whole frame (A draw → render stream → B) read back from B and compared bit for bit (`--abort`: a rejected FLUSH) |
@@ -27,11 +27,14 @@ the PC's Ethernet port needs an address in 192.168.1.0/24, for example from an a
 adapter name from `Get-NetAdapter`):
 
 ```
-New-NetIPAddress -InterfaceAlias "Ethernet" -IPAddress 192.168.1.112 -PrefixLength 24
+New-NetIPAddress -InterfaceAlias "Ethernet" -IPAddress 192.168.1.2 -PrefixLength 24
 ```
 
 On a network with a DHCP server, set `GPU2_IP` to the leased address or a name for it: every tool takes it as its
 default `--ip`, and `fb_status.py` prints the address in use and whether it is a lease.
+
+The one-chip Kintex-7 design has MAC 00:0a:35:01:02:07 and falls back to **192.168.1.11**: set `GPU2_IP` to it, and
+`GPU2_CLK_MHZ` to the build's clock (the tools' default is the two boards' 120 MHz).
 
 Replies go back to the address and port the last valid datagram came from, so the tools may run in
 Windows or in WSL (WSL2's NAT forwards the replies).
@@ -45,7 +48,7 @@ python3 eth_rx_sweep.py --rxdly 1    # optional: re-measure the 1000 Mbit/s rece
 powershell -File udp_blast.ps1 -Count 1000000 -Mbps 990
 ```
 
-Board A powers up with RXDLY on and tap 19 (the measured centre of the receive window).
+The board powers up with RXDLY on and tap 19 (the centre of board A's receive window).
 
 To test 100 Mbit/s without touching the PC's NIC settings: `python3 phy_opt.py --adv1000 0`
 (back: `--adv1000 1`). Never change RXDLY or the tap with plain register writes: use `phy_opt.py` /
@@ -73,13 +76,14 @@ for refresh r and frame rate f, and is presented once per vsync of that slot (30
 2-3-2-3-2), so the cadence does not depend on network jitter. The host keeps `--depth` (3) frames in flight and skips
 a frame whose slot is already over (bandwidth too low); `--verify` reads the last frame back from B and compares it.
 
-Bandwidth = width x height x bytes per pixel (RGB565 2, RGB 3, others 4) x fps; the host -> A path sustains about
-52 MB/s: 800x450 RGB565 at 30 fps = 21.6 MB/s, 800x600 = 28.8 MB/s, 1280x720 = 55 MB/s (a few skips).
+Bandwidth = width x height x bytes per pixel (RGB565 2, RGB 3, others 4) x fps: 800x450 RGB565 at 30 fps = 21.6 MB/s,
+800x600 = 28.8 MB/s, 1280x720 = 55 MB/s. `fb_bench.py`'s upload test says what the host sustains; above it frames are
+skipped.
 
 The summary line "vsyncs on screen per frame ... N of M as planned" checks the cadence from B's EV_PRESENT vsync
 counts; "B underruns" and "B command errors" must stay 0.
 
-## 2D, palette, cursor (`fbproto` calls, docs §20)
+## 2D, palette, cursor (`fbproto` calls)
 
 ```
 b.read_image(h, fp.TF_RGBA8888, x, y, w, h_, storage_fmt=fp.FMT_RGB565)      # glReadPixels / DirectDraw Lock

@@ -2,7 +2,8 @@
 /* Copyright (c) 2026 Dmytro Ivanysh */
 /*
  * fpgagpu: the userspace interface of the FPGA GPU's DRM driver. The GPU is two FPGA boards on Ethernet; the driver
- * talks to board A over UDP (the protocol of host/fb/fbproto.py), and board A forwards board B's share.
+ * talks to board A over UDP (the protocol of host/fb/fbproto.py), and board A forwards board B's share. Or it is one
+ * chip that holds both: the interface is the same, with "board A" its geometry side and "board B" its pixel side.
  */
 #ifndef _UAPI_FPGAGPU_DRM_H_
 #define _UAPI_FPGAGPU_DRM_H_
@@ -34,12 +35,13 @@ extern "C" {
 /* GET_PARAM: one value, from the latest STATUS the boards sent or from the transport */
 enum drm_fpgagpu_param {
 	FPGAGPU_PARAM_STATUS_LAYOUT	= 0,	/* STATUS word 0: the layout of the words that follow */
-	FPGAGPU_PARAM_A_BUILD		= 1,	/* STATUS word 1: board A's build number */
+	FPGAGPU_PARAM_A_BUILD		= 1,	/* STATUS word 1: board A's build number (one chip: its own) */
 	FPGAGPU_PARAM_A_FLAGS		= 2,	/* STATUS word 3: board A's flags; bits 31 / 30: the vertex core has no
-						 * SIN / COS / no integer divider */
+						 * SIN / COS / no integer divider; bit 29: one chip, one memory */
 	FPGAGPU_PARAM_B_FLAGS		= 3,	/* STATUS word 37: board B's flags; bits 31 / 30 the same for the
 						 * fragment core, bits 29 / 28 CLAMP / SQRT-RCPM-RSQM */
-	FPGAGPU_PARAM_LINK_FLAGS	= 4,	/* STATUS word 42: bit 0 board B alive, bit 2 the board link trained */
+	FPGAGPU_PARAM_LINK_FLAGS	= 4,	/* STATUS word 42: bit 0 board B alive, bit 2 the board link trained (one
+						 * chip: both set) */
 	FPGAGPU_PARAM_RTT_US		= 5,	/* the transport's smoothed round trip to board A, microseconds */
 };
 

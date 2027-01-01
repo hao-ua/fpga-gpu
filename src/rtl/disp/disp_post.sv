@@ -78,7 +78,10 @@ module disp_post (
         s2_mode <= c_mode;
     end
     // ---------------- N+2 -> N+3: base pixel, cursor word ----------------
-    reg         s3_de, s3_hs, s3_vs, s3_cur; reg [1:0] s3_mode; reg [23:0] s3_p; reg [31:0] s3_c;
+    reg         s3_de, s3_hs, s3_vs, s3_cur; reg [1:0] s3_mode; reg [23:0] s3_p;
+    // kept out of the DSP input registers: the DSPs would take cur_q along with it, and a memory without its read
+    // register cannot be block RAM
+    (* keep = "true" *) reg [31:0] s3_c;
     always @(posedge pclk) begin
         s3_de <= s2_de; s3_hs <= s2_hs; s3_vs <= s2_vs; s3_cur <= s2_cur; s3_mode <= s2_mode;
         s3_p <= s2_p8 ? pal_q : s2_dc; s3_c <= cur_q;
@@ -86,7 +89,8 @@ module disp_post (
     // ---------------- N+3 -> N+4: products ----------------
     wire [7:0]  a  = s3_c[31:24], ia = 8'd255 - s3_c[31:24];
     reg         s4_de, s4_hs, s4_vs, s4_cur; reg [1:0] s4_mode; reg [23:0] s4_p, s4_x; reg [31:0] s4_c;
-    reg  [15:0] s4_ca [0:2], s4_pa [0:2];
+    (* use_dsp = "yes" *) reg [15:0] s4_ca [0:2];
+    (* use_dsp = "yes" *) reg [15:0] s4_pa [0:2];
     integer     ch;
     always @(posedge pclk) begin
         s4_de <= s3_de; s4_hs <= s3_hs; s4_vs <= s3_vs; s4_cur <= s3_cur; s4_mode <= s3_mode; s4_p <= s3_p; s4_c <= s3_c;

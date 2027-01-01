@@ -141,16 +141,16 @@ module pixel_blend_b (
             c_mm <= (b_o == 3'd3) ? ((b_s < b_d16) ? b_s : b_d16) : ((b_s > b_d16) ? b_s : b_d16);
             c_o <= b_o; c_s <= b_s; c_d <= b_d;
         end
-        // D: / (2^n - 1)
+        // D: / (2^n - 1): the quotient registered straight off the multiplier
         wire [54:0] p = 55'(c_w) * 55'(m34);
-        wire [12:0] q = p[45:33];                            // floor(w / (2^n - 1)) <= 2 ONE + 1
         reg [12:0] d_q, d_mm, d_s; reg d_zero; reg [2:0] d_o; reg [7:0] d_d;
         always @(posedge clk) begin
-            d_q <= (q > one) ? one : q;
+            d_q <= p[45:33];                                 // floor(w / (2^n - 1)) <= 2 ONE + 1
             d_zero <= c_zero; d_mm <= c_mm; d_o <= c_o; d_s <= c_s; d_d <= c_d;
         end
-        // E: select, dither / truncate, mask
-        wire [12:0] v = !d_en ? d_s : (d_o == 3'd3 || d_o == 3'd4) ? d_mm : d_zero ? 13'd0 : d_q;
+        // E: clamp to ONE, select, dither / truncate, mask
+        wire [12:0] d_qc = (d_q > one) ? one : d_q;
+        wire [12:0] v = !d_en ? d_s : (d_o == 3'd3 || d_o == 3'd4) ? d_mm : d_zero ? 13'd0 : d_qc;
         wire [13:0] u = {1'b0, v} + {10'd0, d_t};
         reg [7:0] e_out;
         always @(posedge clk) e_out <= d_m[3-g] ? u[11:4] : d_d;

@@ -69,7 +69,8 @@ while {![file exists $stopf]} {
     # frame read as 48 fails the sequence check or shows a layout below 4
     set b [read_words $tB 48]
     if {[llength $b] == 0 || [lindex $b 0] < 0xB0000004} { set b [read_words $tB 24] }
-    set a [read_words $tA 123]                          ;# STATUS layout 13: 123 words (122 on layout 12, 116 before), as a_status_jtag.tcl
+    set a [read_words $tA 149]                          ;# STATUS layout 14: 149 words (123 on layout 13, 122 on layout 12, 116 before), as a_status_jtag.tcl
+    if {[llength $a] == 0 || [lindex $a 0] < 14} { set a [read_words $tA 123] }
     if {[llength $a] == 0 || [lindex $a 0] < 13} { set a [read_words $tA 122] }
     if {[llength $a] == 0 || [lindex $a 0] < 12} { set a [read_words $tA 116] }
     if {[llength $a] == 0 || [llength $b] == 0} {

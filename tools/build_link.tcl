@@ -42,7 +42,7 @@ create_generated_clock -name lclk_fwd -source [get_pins -hierarchical -filter {N
     -divide_by 1 [get_ports $tx_clk_port]
 # The receiver trains its capture clock to the data eye it actually sees, so the position of the
 # forwarded clock edge relative to the data is irrelevant (what matters is data-to-data skew, which
-# the uniform IOB/ODDR structure keeps within ~0.3 ns, and the measured EYE). The data outputs are
+# the uniform IOB/ODDR structure keeps within ~0.3 ns, and the eye). The data outputs are
 # therefore not timed against lclk_fwd: a +-period/10 promise is not achievable above 100 MHz (the
 # ODDR->pad vs clock ODDR->pad relationship is ~1.5 ns at the fast corner) and would only report
 # meaningless failures.

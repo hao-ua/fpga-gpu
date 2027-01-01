@@ -5,9 +5,27 @@
 // 3 per triangle, in order) must equal the golden bit for bit, and the draw must end with the stage idle.
 //   +SEED_<n>  (tools/gen/av_<n>_*.mem / .hex;  python3 tools/a_vtx_ref.py <n> [--mode strip|fan] [--arrays] [--u8])
 //   +STALL     random back-pressure on the vertex output (vo_ready)
+//   -Defines VS_NL4 / VS_NL8 / VS_NL32: the vertex core's lanes per warp (default 16; the stream is the same at every
+//   count), VS_U1 / VS_U2: one / two quarter-rate units per kind (default: one per four lanes)
 `default_nettype none
 module tb_a_vertex;
     localparam int W = 24, TW = 96, NVEC = 8, VW = NVEC * TW;
+`ifdef VS_NL4
+    localparam int NL = 4;
+`elsif VS_NL8
+    localparam int NL = 8;
+`elsif VS_NL32
+    localparam int NL = 32;
+`else
+    localparam int NL = 16;
+`endif
+`ifdef VS_U1
+    localparam int NU = 1;
+`elsif VS_U2
+    localparam int NU = 2;
+`else
+    localparam int NU = -1;
+`endif
     reg clk = 0; always #5 clk = ~clk;
     reg rst = 1;
     reg         iram_we = 0, param_we = 0, ad_we = 0, ac_we = 0, dr_start = 0, vo_ready = 1;
@@ -17,7 +35,7 @@ module tb_a_vertex;
     reg  [2:0]  dr_mode = 0; reg dr_indexed = 0, dr_u8 = 0; reg [29:0] dr_idx_base = 0; reg [31:0] dr_first = 0, dr_count = 0; reg [7:0] varmask = 0;
     wire        dr_busy, dr_ok, err_stack, r_en, r_rdy, r_valid, vo_valid, vo_first; wire [28:0] r_addr; wire [255:0] rd_data;
     wire [TW-1:0] vo_pos; wire [VW-1:0] vo_var; wire [1:0] vo_prim; wire [W-1:0] vo_psize;
-    a_vertex #(.NVEC(NVEC)) dut (.clk, .rst, .iram_we, .iram_waddr, .iram_wdata, .param_we, .param_idx, .param_data,
+    a_vertex #(.NVEC(NVEC), .NL(NL), .NSFU(NU), .NSC(NU), .NCVT(NU), .NINT(NU)) dut (.clk, .rst, .iram_we, .iram_waddr, .iram_wdata, .param_we, .param_idx, .param_data,
         .ad_we, .ad_idx, .ad_en, .ad_type, .ad_norm, .ad_base, .ad_size, .ad_stride, .ad_off, .ac_we, .ac_idx, .ac_const,
         .dr_start, .dr_mode, .dr_indexed, .dr_u8, .dr_idx_base, .dr_first, .dr_count, .dr_varmask(varmask), .dr_ok, .copy_busy(), .draw_done(), .dr_busy, .err_stack,
         .r_en, .r_addr, .r_rdy, .r_valid, .rd_data, .vo_valid, .vo_ready, .vo_pos, .vo_var, .vo_first, .vo_prim, .vo_psize);
@@ -95,7 +113,7 @@ module tb_a_vertex;
         if (dr_busy) begin
             err++;
             $display("  stage still busy after %0d cycles: feed ist %0d i %0d cl %0d cs %0d r_en %b ref_valid %b jobs %0d inflight %0d | asm st %0d consumed %0d fifo %0d vi %0d cur slot %0d | done %b free %b lq %0d core idle %b in_ready %b out_valid %b",
-                     cyc, dut.u_feed.ist, dut.u_feed.i, dut.u_feed.cl, dut.u_feed.cs, dut.u_feed.r_en, dut.u_feed.ref_valid, dut.u_feed.jq_cnt, dut.u_feed.inflight,
+                     cyc, dut.u_feed.u_iss.ist, dut.u_feed.u_iss.i, dut.u_feed.cl, dut.u_feed.cs, dut.u_feed.r_en, dut.u_feed.ref_valid, dut.u_feed.jq_cnt, dut.u_feed.inflight,
                      dut.u_asm.st, dut.u_asm.consumed, dut.u_asm.f_cnt, dut.u_asm.vi, dut.u_asm.cur[7:4],
                      dut.u_rbuf.done, dut.u_rbuf.slot_free, dut.u_rbuf.lq_cnt, dut.u_core.idle, dut.u_core.in_ready, dut.u_core.out_valid);
         end

@@ -39,8 +39,8 @@ module tb_a_render;
     wire [47:0] g_st_z, g_st_sc; wire [95:0] g_st_gb; wire [31:0] c_vis; wire [6*32-1:0] c_cz;
     wire [3:0] g_st_zc; wire g_st_lazy, g_cz_d16; wire [23:0] g_cz_init;
     wire g_skip, g_cl_any, g_cl_sc; wire [12:0] g_cl_y0, g_cl_y1; wire [31:0] c_bskip;
-    wire g_rbusy, g_fb_ok, g_draw_ok, g_copy_busy;
-    fb_dispatch_a #(.B_WAIT(200)) disp (.clk, .rst, .q_valid, .q_data, .q_ready, .g_render_done, .g_render, .g_rbusy, .g_fb_ok, .g_draw_ok, .g_copy_busy,
+    wire g_rbusy, g_fb_ok, g_draw_ok, g_copy_busy, g_fin, g_mem_ok;
+    fb_dispatch_a #(.B_WAIT(200)) disp (.clk, .rst, .q_valid, .q_data, .q_ready, .g_render_done, .g_render, .g_rbusy, .g_rwalk(g_rbusy), .g_fb_ok, .g_draw_ok, .g_copy_busy,
         .g_ad_type, .g_ad_norm, .g_st_z, .g_st_gb, .g_st_sc, .g_st_zc, .g_st_lazy, .g_cz_d16, .g_cz_init,
         .g_skip, .g_cl_any, .g_cl_sc, .g_cl_y0, .g_cl_y1,
         .x_cmd_valid(x_cv), .x_op, .x_addr, .x_len, .x_seed, .x_flags, .x_cmd_ready(1'b1), .x_busy(1'b0),
@@ -50,7 +50,7 @@ module tb_a_render;
         .rd_req, .rd_len, .rd_valid, .rd_data(rd_data32), .rd_ready(1'b1), .rd_done,
         .link_ok(1'b1), .sync_go(1'b0), .f_valid, .f_data, .f_len, .f_last, .f_ready(1'b1),
         .c_cmds, .c_errs, .last_err, .last_err_seq, .mt_last_errors(mt_last), .c_fwd,
-        .g_busy, .g_frame_done, .g_ld_done, .g_frame, .g_ld_start, .g_param_we, .g_ad_we, .g_ac_we, .g_st_we, .g_dr_start,
+        .g_busy, .g_fin, .g_mem_ok, .g_frame_done, .g_ld_done, .g_frame, .g_ld_start, .g_param_we, .g_ad_we, .g_ac_we, .g_st_we, .g_dr_start,
         .g_ld_addr, .g_ad_base, .g_dr_idx_base, .g_ld_len, .g_st_w, .g_st_h, .g_param_idx, .g_st_fsmask, .g_param_data, .g_ac_const, .g_st_vp,
         .g_ad_idx, .g_ac_idx, .g_ad_en, .g_st_cw, .g_st_z0, .g_dr_indexed, .g_dr_u8, .g_ad_size, .g_dr_mode, .g_ad_stride, .g_ad_off, .g_dr_first, .g_dr_count,
         .g_st_cull, .g_st_lw, .g_st_did);
@@ -63,12 +63,12 @@ module tb_a_render;
         end
     end
     always @(posedge clk) if (ev_valid && ev_i == 2 && ev_data == {24'h0, EV_ERROR}) errors_ev <= errors_ev + 1;
-    // the geometry stage on mem_arb (3 read, 2 write ports) and the MIG model
-    wire [2:0] r_en, r_rdy, r_valid; wire [1:0] w_req, w_en, w_wren, w_wend, w_rdy, w_wdf_rdy; wire [86:0] r_addr; wire [57:0] w_addr; wire [255:0] rd_data;
-    wire [511:0] w_data; wire [63:0] w_mask;
+    // the geometry stage on mem_arb (3 read ports, 1 write port) and the MIG model
+    wire [2:0] r_en, r_rdy, r_valid; wire w_req, w_en, w_wren, w_wend, w_rdy, w_wdf_rdy; wire [86:0] r_addr; wire [28:0] w_addr; wire [255:0] rd_data;
+    wire [255:0] w_data; wire [31:0] w_mask;
     wire app_en, app_wdf_wren, app_wdf_end, app_rdy, app_wdf_rdy, app_rd_valid; wire [2:0] app_cmd; wire [28:0] app_addr;
     wire [255:0] app_wdf_data, app_rd_data; wire [31:0] app_wdf_mask; int mig_errors; longint n_wr, n_rd;
-    mem_arb #(.NR(3), .NW(2), .RO_AW(5), .RO_RESERVE(4), .MUST_RUN(3'b000)) arb (.clk, .rst,
+    mem_arb #(.NR(3), .NW(1), .RO_AW(5), .RO_RESERVE(4), .MUST_RUN(3'b000)) arb (.clk, .rst,
         .r_en, .r_addr, .r_rdy, .r_valid, .rd_data, .w_req, .w_en, .w_addr, .w_data, .w_mask, .w_wren, .w_wend, .w_rdy, .w_wdf_rdy,
         .app_en, .app_cmd, .app_addr, .app_wdf_data, .app_wdf_mask, .app_wdf_wren, .app_wdf_end,
         .app_rdy, .app_wdf_rdy, .app_rd_data_valid(app_rd_valid), .app_rd_data);
@@ -84,45 +84,45 @@ module tb_a_render;
         .g_st_zc, .g_st_lazy, .g_cz_d16, .g_cz_init, .c_cz,
         .g_skip, .g_cl_any, .g_cl_sc, .g_cl_y0, .g_cl_y1, .c_bskip,
         .g_dr_start, .g_dr_mode, .g_dr_indexed, .g_dr_u8, .g_dr_idx_base, .g_dr_first, .g_dr_count, .g_render, .g_render_done, .g_abort(1'b0), .g_abort_soft(1'b0),
-        .g_busy, .err_stack, .rec_ovf(), .bin_ovf(), .tri_count, .c_quads,
+        .g_busy, .g_fin, .g_mem_ok, .err_stack, .rec_ovf(), .bin_ovf(), .tri_count, .c_quads,
         .r_en, .r_addr, .r_rdy, .r_valid, .rd_data, .w_req, .w_en, .w_addr, .w_data, .w_mask, .w_wren, .w_wend, .w_rdy, .w_wdf_rdy,
         .rs_valid, .rs_data, .rs_ready);
     // +TRACE: the bank signals, the record writes and the render side's record reads
     always @(posedge clk) if ($test$plusargs("TRACE")) begin
         if (g_frame) $display("TRACE %0t FRAME_BEGIN gbank %b -> %b", $time, u_geom.gbank, u_geom.gbank_c);
         if (g_render) $display("TRACE %0t RENDER go_bank %b", $time, u_geom.gbank);
-        if (u_geom.u_set.w_en && u_geom.u_set.w_rdy && u_geom.u_set.bc == 0) $display("TRACE %0t record write tid %0d bank %b addr %h", $time, u_geom.u_set.tid, u_geom.u_set.bank, u_geom.u_set.w_addr);
-        if (u_geom.u_rn.r_acc) $display("TRACE %0t walker read kind %0d slot %0d q_bank %b addr %h (outstanding %0d)", $time, u_geom.u_rn.r_kind[1:0],
-                                         u_geom.u_rn.r_kind[5:2], u_geom.u_rn.q_bank, u_geom.u_rn.r_addr, u_geom.u_rn.outstanding);
+        if (u_geom.u_set.w_en && u_geom.u_set.w_rdy && u_geom.u_set.u_rec.bc == 0) $display("TRACE %0t record write tid %0d bank %b addr %h", $time, u_geom.u_set.u_back.tid, u_geom.u_set.bank, u_geom.u_set.w_addr);
+        if (u_geom.u_rn.u_fetch.r_acc) $display("TRACE %0t walker read kind %0d slot %0d q_bank %b addr %h (outstanding %0d)", $time, u_geom.u_rn.u_fetch.r_kind[1:0],
+                                         u_geom.u_rn.u_fetch.r_kind[5:2], u_geom.u_rn.q_bank, u_geom.u_rn.r_addr, u_geom.u_rn.u_fetch.outstanding);
     end
     // +VTRACE: every list entry the fetcher takes and every visit the rasterizer takes (the walk's order)
     always @(posedge clk) if ($test$plusargs("VTRACE")) begin
-        if (u_geom.u_rn.fs == u_geom.u_rn.F_MARK && !u_geom.u_rn.v_full)
-            $display("VT %0t band %0d count %0d head %0h next %0d (%0d)", $time, u_geom.u_rn.fband, u_geom.u_rn.f_count, u_geom.u_rn.f_head,
-                     u_geom.u_rn.nx_band, u_geom.u_rn.nx_v);
-        if (u_geom.u_rn.rt_ent) $display("VT %0t line in: lane3 next %0h (l_left %0d)", $time, rd_data[224 +: 23], u_geom.u_rn.l_left);
-        if (u_geom.u_rn.fs == u_geom.u_rn.F_ENT && u_geom.u_rn.n_left != 0 && u_geom.u_rn.ln_cnt != 0 && !u_geom.u_rn.v_full && u_geom.u_rn.can_issue && !u_geom.u_rn.line_go)
-            $display("VT %0t entry band %0d lane %0d: tid %0d first %0d nb %0d (n_left %0d)", $time, u_geom.u_rn.fband, u_geom.u_rn.lane,
-                     u_geom.u_rn.ent_cur[19:0], u_geom.u_rn.ent_cur[63], u_geom.u_rn.ent_cur[59:56], u_geom.u_rn.n_left);
-        if (u_geom.u_rn.fs == u_geom.u_rn.F_TRI && u_geom.u_rn.r_en == 0 || (u_geom.u_rn.fs == u_geom.u_rn.F_TRI && u_geom.u_rn.r_rdy))
-            $display("VT %0t tri issue? tid %0d fbi %0d fnb %0d bq_w %0d bq_r %0d bres %0d free %0d can %b line_go %b", $time, u_geom.u_rn.ftid, u_geom.u_rn.fbi,
-                     u_geom.u_rn.fnb, u_geom.u_rn.bq_w, u_geom.u_rn.bq_r, u_geom.u_rn.bres, u_geom.u_rn.bq_free, u_geom.u_rn.can_issue, u_geom.u_rn.line_go);
-        if (u_geom.u_rn.r_valid && u_geom.u_rn.fetch_on && u_geom.u_rn.kq_h[1:0] == 2'd2) $display("VT %0t tri burst in: word1 %0d (bq_w %0d)", $time, rd_data[63:32], u_geom.u_rn.bq_w);
-        if (u_geom.u_rn.tb_ld) $display("VT %0t tri burst out: word1 %0d (bq_r %0d)", $time, u_geom.u_rn.bq[u_geom.u_rn.bq_r[4:0]][63:32], u_geom.u_rn.bq_r);
-        if (u_geom.u_rn.drop_now) $display("VT %0t tri burst dropped: word1 %0d (bq_r %0d, %0d to drop)", $time, u_geom.u_rn.bq[u_geom.u_rn.bq_r[4:0]][63:32], u_geom.u_rn.bq_r, u_geom.u_rn.odrop);
-        if (u_geom.u_rn.st == u_geom.u_rn.W_VISIT && !u_geom.u_rn.v_empty && u_geom.u_rn.v_rdy[u_geom.u_rn.vr] && !u_geom.u_rn.soft_pend)
-            $display("VT %0t visit kind %0d tid %0d first %0d", $time, u_geom.u_rn.v_kind[u_geom.u_rn.vr], u_geom.u_rn.v_tid[u_geom.u_rn.vr], u_geom.u_rn.v_first[u_geom.u_rn.vr]);
+        if (u_geom.u_rn.u_fetch.fs == u_geom.u_rn.u_fetch.F_MARK && !u_geom.u_rn.u_fetch.v_full)
+            $display("VT %0t band %0d count %0d head %0h next %0d (%0d)", $time, u_geom.u_rn.u_fetch.fband, u_geom.u_rn.u_fetch.f_count, u_geom.u_rn.u_fetch.f_head,
+                     u_geom.u_rn.u_fetch.nx_band, u_geom.u_rn.u_fetch.nx_v);
+        if (u_geom.u_rn.u_fetch.rt_ent) $display("VT %0t line in: lane3 next %0h (l_left %0d)", $time, rd_data[224 +: 23], u_geom.u_rn.u_fetch.l_left);
+        if (u_geom.u_rn.u_fetch.fs == u_geom.u_rn.u_fetch.F_ENT && u_geom.u_rn.u_fetch.n_left != 0 && u_geom.u_rn.u_fetch.ln_cnt != 0 && !u_geom.u_rn.u_fetch.v_full && u_geom.u_rn.u_fetch.can_issue && !u_geom.u_rn.u_fetch.line_go)
+            $display("VT %0t entry band %0d lane %0d: tid %0d first %0d nb %0d (n_left %0d)", $time, u_geom.u_rn.u_fetch.fband, u_geom.u_rn.u_fetch.lane,
+                     u_geom.u_rn.u_fetch.ent_cur[19:0], u_geom.u_rn.u_fetch.ent_cur[63], u_geom.u_rn.u_fetch.ent_cur[59:56], u_geom.u_rn.u_fetch.n_left);
+        if (u_geom.u_rn.u_fetch.fs == u_geom.u_rn.u_fetch.F_TRI && u_geom.u_rn.r_en == 0 || (u_geom.u_rn.u_fetch.fs == u_geom.u_rn.u_fetch.F_TRI && u_geom.u_rn.r_rdy))
+            $display("VT %0t tri issue? tid %0d fbi %0d fnb %0d bq_w %0d bq_r %0d bres %0d free %0d can %b line_go %b", $time, u_geom.u_rn.u_fetch.ftid, u_geom.u_rn.u_fetch.fbi,
+                     u_geom.u_rn.u_fetch.fnb, u_geom.u_rn.u_fetch.bq_w, u_geom.u_rn.u_out.bq_r, u_geom.u_rn.u_fetch.bres, u_geom.u_rn.u_fetch.bq_free, u_geom.u_rn.u_fetch.can_issue, u_geom.u_rn.u_fetch.line_go);
+        if (u_geom.u_rn.r_valid && u_geom.u_rn.u_fetch.fetch_on && u_geom.u_rn.u_fetch.kq_h[1:0] == 2'd2) $display("VT %0t tri burst in: word1 %0d (bq_w %0d)", $time, rd_data[63:32], u_geom.u_rn.u_fetch.bq_w);
+        if (u_geom.u_rn.u_out.tb_ld) $display("VT %0t tri burst out: word1 %0d (bq_r %0d)", $time, u_geom.u_rn.u_out.bq[u_geom.u_rn.u_out.bq_r[4:0]][63:32], u_geom.u_rn.u_out.bq_r);
+        if (u_geom.u_rn.u_out.drop_now) $display("VT %0t tri burst dropped: word1 %0d (bq_r %0d, %0d to drop)", $time, u_geom.u_rn.u_out.bq[u_geom.u_rn.u_out.bq_r[4:0]][63:32], u_geom.u_rn.u_out.bq_r, u_geom.u_rn.u_out.odrop);
+        if (u_geom.u_rn.u_walk.st == u_geom.u_rn.u_walk.W_VISIT && !u_geom.u_rn.u_walk.v_empty && u_geom.u_rn.u_fetch.v_rdy[u_geom.u_rn.u_walk.vr] && !u_geom.u_rn.u_walk.soft_pend)
+            $display("VT %0t visit kind %0d tid %0d first %0d", $time, u_geom.u_rn.u_walk.v_kind[u_geom.u_rn.u_walk.vr], u_geom.u_rn.u_walk.v_tid[u_geom.u_rn.u_walk.vr], u_geom.u_rn.u_walk.v_first[u_geom.u_rn.u_walk.vr]);
     end
     // +CZTRACE: every coarse-depth decision (as tools/a_raster_ref.py prints them with CZ_TRACE=1)
-    always @(posedge clk) if ($test$plusargs("CZTRACE") && u_geom.u_rn.d1_v)
-        $display("CZ %0h %0h cov %0h zc %0h ok %0d lo %06h hi %06h val %06h ep %0d cut %0d inv %0d", u_geom.u_rn.d1_qx, u_geom.u_rn.d1_qy,
-                 u_geom.u_rn.d1_cov, u_geom.u_rn.d1_zc, u_geom.u_rn.d1_ok, u_geom.u_rn.d1_lo, u_geom.u_rn.d1_hi, u_geom.u_rn.d1_val,
-                 u_geom.u_rn.d1_ep, u_geom.u_rn.d1_cut, u_geom.u_rn.d1_inv);
+    always @(posedge clk) if ($test$plusargs("CZTRACE") && u_geom.u_rn.u_cz.d1_v)
+        $display("CZ %0h %0h cov %0h zc %0h ok %0d lo %06h hi %06h val %06h ep %0d cut %0d inv %0d", u_geom.u_rn.u_cz.d1_qx, u_geom.u_rn.u_cz.d1_qy,
+                 u_geom.u_rn.u_cz.d1_cov, u_geom.u_rn.u_cz.d1_zc, u_geom.u_rn.u_cz.d1_ok, u_geom.u_rn.u_cz.d1_lo, u_geom.u_rn.u_cz.d1_hi, u_geom.u_rn.u_cz.d1_val,
+                 u_geom.u_rn.u_cz.d1_ep, u_geom.u_rn.u_cz.d1_cut, u_geom.u_rn.u_cz.d1_inv);
     // the walk's fetch: the most reads in flight, the cycles the rasterizer waited for a visit's header
     int max_out = 0, hdr_wait = 0;
     always @(posedge clk) begin
-        if (u_geom.u_rn.outstanding > max_out) max_out = u_geom.u_rn.outstanding;
-        if (u_geom.u_rn.st == u_geom.u_rn.W_VISIT && !u_geom.u_rn.v_empty && !u_geom.u_rn.v_rdy[u_geom.u_rn.vr]) hdr_wait++;
+        if (u_geom.u_rn.u_fetch.outstanding > max_out) max_out = u_geom.u_rn.u_fetch.outstanding;
+        if (u_geom.u_rn.u_walk.st == u_geom.u_rn.u_walk.W_VISIT && !u_geom.u_rn.u_walk.v_empty && !u_geom.u_rn.u_fetch.v_rdy[u_geom.u_rn.u_walk.vr]) hdr_wait++;
     end
     // the stream sink: random back-pressure, every beat compared with the model's in order
     reg [63:0] exp_beats [$]; int nbeat = 0, err = 0, render_done = 0, overlap = 0, bank_bad = 0, frames_begun = 0, rz_mid = 0;
@@ -132,7 +132,7 @@ module tb_a_render;
     always @(posedge clk) if (u_geom.rn_busy) rn_cyc++;
     // +RNPROF: the rasterizer's cycles per state while the render side is busy (where the walk's time goes)
     int hw [int];
-    always @(posedge clk) if (u_geom.rn_busy && $test$plusargs("RNPROF")) hw[int'(u_geom.u_rn.st)]++;
+    always @(posedge clk) if (u_geom.rn_busy && $test$plusargs("RNPROF")) hw[int'(u_geom.u_rn.u_walk.st)]++;
     final if ($test$plusargs("RNPROF")) begin
         int k; $display("RNPROF rasterizer states (enum order of a_render st_t):");
         if (hw.first(k)) do $display("  st %2d %9d", k, hw[k]); while (hw.next(k));
@@ -256,9 +256,9 @@ module tb_a_render;
                 if (cyc - last_prog > 1_000_000) begin
                     err++;
                     $display("  STALL after %0d cycles: dispatcher st %0d g_busy %b g_rbusy %b g_fb_ok %b g_draw_ok %b copy_busy %b | commands %0d frames begun %0d rendered %0d beats %0d | render st %0d band %0d | feed ist %0d jobs %0d inflight %0d | asm st %0d dq %0d | setup st %0d | binner st %0d busy %b | core idle %b",
-                             cyc, disp.st, g_busy, g_rbusy, g_fb_ok, g_draw_ok, g_copy_busy, c_cmds, frames_begun, render_done, nbeat, u_geom.u_rn.st, u_geom.u_rn.band,
-                             u_geom.u_vtx.u_feed.ist, u_geom.u_vtx.u_feed.jq_cnt, u_geom.u_vtx.u_feed.inflight, u_geom.u_vtx.u_asm.st, u_geom.u_vtx.u_asm.d_cnt,
-                             u_geom.u_set.st, u_geom.u_bin.st, u_geom.b_busy, u_geom.u_vtx.u_core.idle);
+                             cyc, disp.u_seq.st, g_busy, g_rbusy, g_fb_ok, g_draw_ok, g_copy_busy, c_cmds, frames_begun, render_done, nbeat, u_geom.u_rn.u_walk.st, u_geom.u_rn.u_walk.band,
+                             u_geom.u_vtx.u_feed.u_iss.ist, u_geom.u_vtx.u_feed.jq_cnt, u_geom.u_vtx.u_feed.inflight, u_geom.u_vtx.u_asm.st, u_geom.u_vtx.u_asm.d_cnt,
+                             u_geom.u_set.u_front.st, u_geom.u_bin.st, u_geom.b_busy, u_geom.u_vtx.u_core.idle);
                     break;
                 end
             end
@@ -267,7 +267,7 @@ module tb_a_render;
         if (render_done < 2) begin
             err++;
             $display("  %0d of 2 frames rendered after %0d cycles (dispatcher st %0d, g_busy %b, commands %0d, errors %0d, render st %0d band %0d beats %0d)",
-                     render_done, cyc, disp.st, g_busy, c_cmds, c_errs, u_geom.u_rn.st, u_geom.u_rn.band, nbeat);
+                     render_done, cyc, disp.u_seq.st, g_busy, c_cmds, c_errs, u_geom.u_rn.u_walk.st, u_geom.u_rn.u_walk.band, nbeat);
         end
         if (frames_begun != 2) begin err++; $display("  %0d frame begins (2 expected)", frames_begun); end
         if (overlap == 0 && !$test$plusargs("RESIZE")) begin err++; $display("  the second frame's FRAME_BEGIN was not taken while the first streamed (no overlap)"); end   // (+RESIZE holds the second frame back)
